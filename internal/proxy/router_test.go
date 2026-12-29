@@ -99,8 +99,8 @@ func TestRouterDistributesNewSessions(t *testing.T) {
 		}
 		counts[account.ID]++
 	}
-	if len(counts) != 2 {
-		t.Fatalf("new sessions were not distributed across accounts: %v", counts)
+	if counts["acct_a"] != 50 || counts["acct_b"] != 50 {
+		t.Fatalf("round robin counts = %v, want 50/50", counts)
 	}
 }
 
@@ -176,5 +176,14 @@ func TestAccountHelpers(t *testing.T) {
 	keys := KeysFromAccounts(accounts)
 	if len(keys) != 2 || keys[0] != "oc_sk_a" || keys[1] != "oc_sk_b" {
 		t.Fatalf("keys = %v", keys)
+	}
+}
+
+func TestAccountSuffix(t *testing.T) {
+	if got := (Account{APIKey: "oc_sk_1234567890abcd"}).Suffix(); got != "…abcd" {
+		t.Errorf("Suffix = %q", got)
+	}
+	if got := (Account{APIKey: "abc"}).Suffix(); got != "…abc" {
+		t.Errorf("short Suffix = %q", got)
 	}
 }

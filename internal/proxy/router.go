@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"hash/fnv"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,6 +15,14 @@ import (
 type Account struct {
 	ID     string
 	APIKey string
+}
+
+func (a Account) Suffix() string {
+	key := strings.TrimSpace(a.APIKey)
+	if len(key) <= 4 {
+		return "…" + key
+	}
+	return "…" + key[len(key)-4:]
 }
 
 func AccountID(apiKey string) string {
@@ -113,6 +120,7 @@ type Router struct {
 	accounts []Account
 	byID     map[string]Account
 	bindings map[string]string
+	next     int
 	store    BindingStore
 	logf     func(format string, args ...any)
 	rev      uint64
@@ -216,7 +224,8 @@ func (r *Router) Resolve(stickyKey string) (Account, bool) {
 		}
 		delete(r.bindings, stickyKey)
 	}
-	index := int(hashStickyKey(stickyKey) % uint32(len(r.accounts)))
+	index := r.next % len(r.accounts)
+	r.next = (index + 1) % len(r.accounts)
 	account := r.accounts[index]
 	r.bindings[stickyKey] = account.ID
 	r.rev++
@@ -261,10 +270,4 @@ func (r *Router) persist() {
 		r.savedRev = rev
 	}
 	r.mu.Unlock()
-}
-
-func hashStickyKey(stickyKey string) uint32 {
-	hasher := fnv.New32a()
-	_, _ = hasher.Write([]byte(stickyKey))
-	return hasher.Sum32()
 }

@@ -222,7 +222,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	if status == 0 {
 		status = http.StatusOK
 	}
-	s.logf("%s %s -> %d (%s) [%s]", r.Method, r.URL.Path, status, time.Since(start).Round(time.Millisecond), account.ID)
+	s.logf("%s %s -> %d (%s) [%s]", r.Method, r.URL.Path, status, time.Since(start).Round(time.Millisecond), account.Suffix())
 }
 
 func (s *Server) rewrite(pr *httputil.ProxyRequest) {
