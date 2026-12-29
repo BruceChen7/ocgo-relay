@@ -1,0 +1,429 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/desktop"
+
+	"github.com/bofengqiye/ocgo-relay/internal/proxy"
+)
+
+const (
+	appTitle      = "OCGo Relay"
+	appVersion    = "0.1.0"
+	secretAccount = "opencode-go-api-key"
+	consoleURL    = "https://opencode.ai/console"
+	panelWidth    = 360
+)
+
+type ProxyPhase string
+
+const (
+	PhaseLoading  ProxyPhase = "loading"
+	PhaseNoKey    ProxyPhase = "no-key"
+	PhaseStopped  ProxyPhase = "stopped"
+	PhaseStarting ProxyPhase = "starting"
+	PhaseRunning  ProxyPhase = "running"
+	PhaseStopping ProxyPhase = "stopping"
+)
+
+type PanelView string
+
+const (
+	ViewHome    PanelView = "home"
+	ViewKeyForm PanelView = "key"
+)
+
+type ValidationPhase string
+
+const (
+	ValidationIdle     ValidationPhase = "idle"
+	ValidationChecking ValidationPhase = "checking"
+	ValidationOK       ValidationPhase = "ok"
+	ValidationFailed   ValidationPhase = "failed"
+)
+
+type Validation struct {
+	Phase   ValidationPhase
+	Message string
+}
+
+type controllerConfig struct {
+	ListenAddr      string
+	UpstreamBaseURL string
+	Store           keyStore
+	Validate        func(context.Context, string) (proxy.KeyInfo, error)
+	LogPath         string
+	Logf            func(format string, args ...any)
+}
+
+type keyStore interface {
+	Load() (string, bool, error)
+	Save(value string) error
+}
+
+type secretKeyStore struct {
+	secrets core.Secrets
+	account string
+}
+
+func (s secretKeyStore) Load() (string, bool, error) { return s.secrets.Get(s.account) }
+func (s secretKeyStore) Save(value string) error     { return s.secrets.Set(s.account, value) }
+
+type Controller struct {
+	app      *core.Scope
+	cfg      controllerConfig
+	proxy    *proxy.Server
+	logf     func(format string, args ...any)
+	endpoint string
+
+	phase         *core.Signal[ProxyPhase]
+	view          *core.Signal[PanelView]
+	validation    *core.Signal[Validation]
+	keyDraft      *core.Signal[string]
+	keyVisible    *core.Signal[bool]
+	keyFocused    *core.Signal[bool]
+	launchAtLogin *core.Signal[bool]
+	uptime        *core.Signal[string]
+	notice        *core.Signal[string]
+	copied        *core.Signal[bool]
+
+	startedUnix atomic.Int64
+	tickStop    chan struct{}
+	tickDone    chan struct{}
+
+	panel *desktop.Window
+	tray  *desktop.Tray
+}
+
+func NewController(app *core.Scope, cfg controllerConfig) *Controller {
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = proxy.DefaultListenAddr
+	}
+	if cfg.UpstreamBaseURL == "" {
+		cfg.UpstreamBaseURL = proxy.DefaultUpstreamBaseURL
+	}
+	if cfg.Validate == nil {
+		base := cfg.UpstreamBaseURL
+		cfg.Validate = func(ctx context.Context, key string) (proxy.KeyInfo, error) {
+			return proxy.ValidateKey(ctx, base, key, nil)
+		}
+	}
+	c := &Controller{
+		app:           app,
+		cfg:           cfg,
+		logf:          cfg.Logf,
+		endpoint:      "http://" + cfg.ListenAddr,
+		phase:         core.NewSignal(app, PhaseLoading),
+		view:          core.NewSignal(app, ViewHome),
+		validation:    core.NewSignal(app, Validation{}),
+		keyDraft:      core.NewSignal(app, ""),
+		keyVisible:    core.NewSignal(app, false),
+		keyFocused:    core.NewSignal(app, false),
+		launchAtLogin: core.NewSignal(app, false),
+		uptime:        core.NewSignal(app, ""),
+		notice:        core.NewSignal(app, ""),
+		copied:        core.NewSignal(app, false),
+	}
+	if c.logf == nil {
+		c.logf = func(string, ...any) {}
+	}
+	server, err := proxy.New(proxy.Config{
+		ListenAddr:      cfg.ListenAddr,
+		UpstreamBaseURL: cfg.UpstreamBaseURL,
+		Logf:            c.logf,
+	})
+	if err != nil {
+		c.logf("init proxy: %v", err)
+		c.phase.Set(PhaseNoKey)
+		c.notice.Set("代理初始化失败：" + err.Error())
+	} else {
+		c.proxy = server
+	}
+	return c
+}
+
+func (c *Controller) Start() {
+	c.app.Cleanup(c.shutdown)
+	desktop.LaunchAtLogin(c.app, func(on bool) {
+		c.post(func() { c.launchAtLogin.Set(on) })
+	})
+	c.startUptimeTicker()
+	go c.loadKey()
+}
+
+func (c *Controller) post(fn func()) { c.app.Post(fn) }
+
+func (c *Controller) shutdown() {
+	if c.tickStop != nil {
+		close(c.tickStop)
+		<-c.tickDone
+		c.tickStop = nil
+	}
+	if c.proxy != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_ = c.proxy.Stop(ctx)
+		cancel()
+	}
+}
+
+func (c *Controller) loadKey() {
+	key, ok, err := c.cfg.Store.Load()
+	c.post(func() {
+		if err != nil {
+			c.logf("keychain load: %v", err)
+			c.phase.Set(PhaseNoKey)
+			c.notice.Set("读取钥匙串失败：" + err.Error())
+			return
+		}
+		if !ok || strings.TrimSpace(key) == "" {
+			c.phase.Set(PhaseNoKey)
+			return
+		}
+		if c.proxy != nil {
+			c.proxy.SetAPIKey(key)
+		}
+		c.phase.Set(PhaseStopped)
+		c.beginStart()
+	})
+}
+
+func (c *Controller) toggleProxy() {
+	switch c.phase.Get() {
+	case PhaseRunning:
+		c.beginStop()
+	case PhaseStopped:
+		c.beginStart()
+	case PhaseNoKey:
+		c.openKeyForm()
+	}
+}
+
+func (c *Controller) onSwitch(on bool) {
+	if on {
+		c.beginStart()
+	} else {
+		c.beginStop()
+	}
+}
+
+func (c *Controller) beginStart() {
+	phase := c.phase.Get()
+	if phase == PhaseRunning || phase == PhaseStarting || phase == PhaseLoading || phase == PhaseNoKey {
+		return
+	}
+	if c.proxy == nil {
+		c.notice.Set("代理初始化失败")
+		return
+	}
+	c.notice.Set("")
+	c.phase.Set(PhaseStarting)
+	go func() {
+		err := c.proxy.Start()
+		c.post(func() {
+			if err != nil {
+				c.phase.Set(PhaseStopped)
+				c.notice.Set("启动代理失败：" + friendlyListenError(err))
+				return
+			}
+			c.startedUnix.Store(time.Now().Unix())
+			c.uptime.Set(formatUptime(0))
+			c.phase.Set(PhaseRunning)
+		})
+	}()
+}
+
+func (c *Controller) beginStop() {
+	if c.phase.Get() != PhaseRunning || c.proxy == nil {
+		return
+	}
+	c.notice.Set("")
+	c.phase.Set(PhaseStopping)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = c.proxy.Stop(ctx)
+		c.startedUnix.Store(0)
+		c.post(func() {
+			c.uptime.Set("")
+			c.phase.Set(PhaseStopped)
+		})
+	}()
+}
+
+func (c *Controller) openKeyForm() {
+	c.keyDraft.Set("")
+	c.keyVisible.Set(false)
+	c.keyFocused.Set(false)
+	c.validation.Set(Validation{})
+	c.notice.Set("")
+	c.view.Set(ViewKeyForm)
+}
+
+func (c *Controller) closeKeyForm() {
+	c.view.Set(ViewHome)
+	c.validation.Set(Validation{})
+	c.keyVisible.Set(false)
+}
+
+func (c *Controller) onKeyDraftChange(value string) {
+	c.keyDraft.Set(value)
+	if c.validation.Get().Phase != ValidationChecking {
+		c.validation.Set(Validation{})
+	}
+}
+
+func (c *Controller) submitKey() {
+	if c.validation.Get().Phase == ValidationChecking {
+		return
+	}
+	draft := strings.TrimSpace(c.keyDraft.Get())
+	if draft == "" {
+		c.validation.Set(Validation{Phase: ValidationFailed, Message: "请先粘贴 OpenCode Go 密钥"})
+		return
+	}
+	c.validation.Set(Validation{Phase: ValidationChecking, Message: "正在验证密钥…"})
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		info, err := c.cfg.Validate(ctx, draft)
+		if err != nil {
+			c.post(func() {
+				c.validation.Set(Validation{Phase: ValidationFailed, Message: keyErrorText(err)})
+			})
+			return
+		}
+		if err := c.cfg.Store.Save(draft); err != nil {
+			c.post(func() {
+				c.validation.Set(Validation{Phase: ValidationFailed, Message: "保存到钥匙串失败：" + err.Error()})
+			})
+			return
+		}
+		if c.proxy != nil {
+			c.proxy.SetAPIKey(draft)
+		}
+		message := "已验证"
+		if info.Models > 0 {
+			message = fmt.Sprintf("已验证 · %d 个模型可用", info.Models)
+		}
+		c.post(func() {
+			c.validation.Set(Validation{Phase: ValidationOK, Message: message})
+			c.view.Set(ViewHome)
+			c.keyDraft.Set("")
+			c.keyVisible.Set(false)
+			c.notice.Set("")
+			switch c.phase.Get() {
+			case PhaseNoKey, PhaseLoading, PhaseStopped:
+				c.phase.Set(PhaseStopped)
+				c.beginStart()
+			}
+		})
+	}()
+}
+
+func (c *Controller) copyEndpoint() {
+	c.app.SetClipboard(c.endpoint)
+	c.copied.Set(true)
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		c.post(func() { c.copied.Set(false) })
+	}()
+}
+
+func (c *Controller) openConsole() {
+	c.app.OpenURL(consoleURL, nil)
+}
+
+func (c *Controller) openLog() {
+	if c.cfg.LogPath == "" {
+		return
+	}
+	if file, err := os.OpenFile(c.cfg.LogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		_ = file.Close()
+	}
+	fileURL := (&url.URL{Scheme: "file", Path: c.cfg.LogPath}).String()
+	c.app.OpenURL(fileURL, func(opened bool) {
+		if !opened {
+			desktop.RevealFile(c.app, c.cfg.LogPath, nil)
+		}
+	})
+}
+
+func (c *Controller) toggleLaunchAtLogin() {
+	on := !c.launchAtLogin.Get()
+	c.launchAtLogin.Set(on)
+	desktop.SetLaunchAtLogin(c.app, on)
+}
+
+func (c *Controller) quit() {
+	c.app.Quit()
+}
+
+func (c *Controller) startUptimeTicker() {
+	c.tickStop = make(chan struct{})
+	c.tickDone = make(chan struct{})
+	go func() {
+		defer close(c.tickDone)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				start := c.startedUnix.Load()
+				if start == 0 {
+					continue
+				}
+				text := formatUptime(time.Since(time.Unix(start, 0)))
+				c.post(func() {
+					if c.startedUnix.Load() != 0 {
+						c.uptime.Set(text)
+					}
+				})
+			case <-c.tickStop:
+				return
+			}
+		}
+	}()
+}
+
+func formatUptime(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	total := int(d / time.Second)
+	days := total / 86400
+	hours := (total % 86400) / 3600
+	minutes := (total % 3600) / 60
+	seconds := total % 60
+	if days > 0 {
+		return fmt.Sprintf("%d 天 %02d 时", days, hours)
+	}
+	return fmt.Sprintf("%02d:%02d:%02d", hours, minutes, seconds)
+}
+
+func keyErrorText(err error) string {
+	switch {
+	case errors.Is(err, proxy.ErrInvalidKey):
+		return "密钥无效，请检查是否复制完整"
+	case errors.Is(err, proxy.ErrNotEntitled):
+		return "该密钥没有 OpenCode Go 订阅或额度不可用"
+	default:
+		return err.Error()
+	}
+}
+
+func friendlyListenError(err error) string {
+	text := strings.ToLower(err.Error())
+	if strings.Contains(text, "address already in use") || strings.Contains(text, "only one usage") {
+		return "端口已被占用，请关闭占用程序后重试"
+	}
+	return err.Error()
+}
