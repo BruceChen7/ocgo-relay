@@ -144,7 +144,7 @@ func (c *Controller) keyFormView() core.Node {
 			core.Text{
 				ContentFunc: func() string {
 					if len(c.accounts.Get()) > 0 {
-						return "同一会话（含子代理）固定使用同一个 Key；新会话自动分配到不同 Key。"
+						return "同一会话（含子代理）固定使用同一个 Key；新会话按轮询分配到不同 Key。"
 					}
 					return "在 OpenCode Console → API keys 创建个人密钥，以 oc_sk_ 开头。"
 				},
