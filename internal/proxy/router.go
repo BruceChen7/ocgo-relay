@@ -19,12 +19,12 @@ type Account struct {
 }
 
 func AccountID(apiKey string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(apiKey)))
+	sum := sha256.Sum256([]byte(NormalizeAPIKey(apiKey)))
 	return "acct_" + hex.EncodeToString(sum[:4])
 }
 
 func NewAccount(apiKey string) Account {
-	key := strings.TrimSpace(apiKey)
+	key := NormalizeAPIKey(apiKey)
 	return Account{ID: AccountID(key), APIKey: key}
 }
 
@@ -32,7 +32,7 @@ func AccountsFromKeys(keys []string) []Account {
 	accounts := make([]Account, 0, len(keys))
 	seen := map[string]bool{}
 	for _, raw := range keys {
-		key := strings.TrimSpace(raw)
+		key := NormalizeAPIKey(raw)
 		if key == "" {
 			continue
 		}
@@ -49,7 +49,7 @@ func AccountsFromKeys(keys []string) []Account {
 func KeysFromAccounts(accounts []Account) []string {
 	keys := make([]string, 0, len(accounts))
 	for _, account := range accounts {
-		if key := strings.TrimSpace(account.APIKey); key != "" {
+		if key := NormalizeAPIKey(account.APIKey); key != "" {
 			keys = append(keys, key)
 		}
 	}

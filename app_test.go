@@ -318,6 +318,30 @@ func TestAddSecondKeyAndRemove(t *testing.T) {
 	}
 }
 
+func TestAddKeyNormalizesWrappedInput(t *testing.T) {
+	store := &fakeStore{}
+	validator := &fakeValidator{info: proxy.KeyInfo{Models: 34}}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ctl := NewController(cx, testControllerConfig(store, validator.Validate))
+		ctl.Start()
+		return ctl.panelView(cx)
+	}, nsgotest.Size(420, 760))
+	app.WaitFor("id:add-key", 2*time.Second)
+	app.Press("id:add-key")
+	app.WaitFor("id:key-input", 2*time.Second)
+	app.Type("id:key-input", ` "oc_sk_test_key" `)
+	app.Press("id:key-save")
+	app.WaitUntil(3*time.Second, func() bool {
+		return app.Exists("id:proxy-status") && app.Find("id:proxy-status").Text == "代理运行中"
+	})
+	if validator.last != "oc_sk_test_key" {
+		t.Fatalf("validator saw %q", validator.last)
+	}
+	if keys, _ := store.saved(); len(keys) != 1 || keys[0] != "oc_sk_test_key" {
+		t.Fatalf("saved keys = %v", keys)
+	}
+}
+
 func TestMaskKey(t *testing.T) {
 	if got := maskKey("oc_sk_1234567890abcd"); got != "oc_sk_…abcd" {
 		t.Errorf("maskKey = %q", got)

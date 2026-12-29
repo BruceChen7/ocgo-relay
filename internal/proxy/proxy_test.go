@@ -340,9 +340,30 @@ func TestStreamingIsFlushed(t *testing.T) {
 	}
 }
 
+func TestNormalizeAPIKey(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"oc_sk_abc123", "oc_sk_abc123"},
+		{"  oc_sk_abc123\n", "oc_sk_abc123"},
+		{`"oc_sk_abc123"`, "oc_sk_abc123"},
+		{`'oc_sk_abc123'`, "oc_sk_abc123"},
+		{"`oc_sk_abc123`", "oc_sk_abc123"},
+		{"OPENCODE_API_KEY=oc_sk_abc123", "oc_sk_abc123"},
+		{"Authorization: Bearer oc_sk_abc123", "oc_sk_abc123"},
+		{"<oc_sk_abc123>", "oc_sk_abc123"},
+		{"oc_sk_ab\u200bc123", "oc_sk_abc123"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := NormalizeAPIKey(tc.in); got != tc.want {
+			t.Errorf("NormalizeAPIKey(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestValidateKey(t *testing.T) {
-	var status int
-	var models string
+	usageStatus := http.StatusOK
+	modelsStatus := http.StatusOK
+	modelsBody := `{"data":[{"id":"a"},{"id":"b"}]}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer good" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -350,9 +371,12 @@ func TestValidateKey(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/inference/go/v1/usage":
-			w.WriteHeader(status)
+			w.WriteHeader(usageStatus)
 		case "/inference/go/v1/models":
-			_, _ = io.WriteString(w, models)
+			w.WriteHeader(modelsStatus)
+			if modelsStatus == http.StatusOK {
+				_, _ = io.WriteString(w, modelsBody)
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -361,26 +385,45 @@ func TestValidateKey(t *testing.T) {
 	base := server.URL + "/inference/go"
 	ctx := context.Background()
 
-	status = http.StatusOK
-	models = `{"data":[{"id":"a"},{"id":"b"}]}`
-	info, err := ValidateKey(ctx, base, "good", server.Client())
+	info, err := ValidateKey(ctx, base, "  good  ", server.Client())
 	if err != nil || info.Models != 2 {
 		t.Fatalf("valid key: info=%+v err=%v", info, err)
 	}
 
-	status = http.StatusUnauthorized
+	modelsStatus = http.StatusInternalServerError
+	info, err = ValidateKey(ctx, base, "good", server.Client())
+	if err != nil || info.Models != 0 {
+		t.Fatalf("valid key without models: info=%+v err=%v", info, err)
+	}
+	modelsStatus = http.StatusOK
+
+	usageStatus = http.StatusUnauthorized
+	modelsStatus = http.StatusUnauthorized
 	if _, err := ValidateKey(ctx, base, "good", server.Client()); !errors.Is(err, ErrInvalidKey) {
-		t.Errorf("401 error = %v", err)
+		t.Errorf("401 both error = %v", err)
 	}
 
-	status = http.StatusForbidden
+	modelsStatus = http.StatusOK
+	info, err = ValidateKey(ctx, base, "good", server.Client())
+	if err != nil || info.Models != 2 {
+		t.Fatalf("401 usage with models fallback: info=%+v err=%v", info, err)
+	}
+
+	usageStatus = http.StatusForbidden
 	if _, err := ValidateKey(ctx, base, "good", server.Client()); !errors.Is(err, ErrNotEntitled) {
 		t.Errorf("403 error = %v", err)
 	}
 
-	status = http.StatusInternalServerError
+	usageStatus = http.StatusInternalServerError
+	modelsStatus = http.StatusOK
+	info, err = ValidateKey(ctx, base, "good", server.Client())
+	if err != nil || info.Models != 2 {
+		t.Fatalf("500 usage with models fallback: info=%+v err=%v", info, err)
+	}
+
+	modelsStatus = http.StatusInternalServerError
 	if _, err := ValidateKey(ctx, base, "good", server.Client()); err == nil || errors.Is(err, ErrInvalidKey) || errors.Is(err, ErrNotEntitled) {
-		t.Errorf("500 error = %v", err)
+		t.Errorf("500 both error = %v", err)
 	}
 
 	if _, err := ValidateKey(ctx, base, "bad", server.Client()); !errors.Is(err, ErrInvalidKey) {

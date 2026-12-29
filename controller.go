@@ -388,7 +388,11 @@ func (c *Controller) submitKey() {
 	if c.validation.Get().Phase == ValidationChecking {
 		return
 	}
-	draft := strings.TrimSpace(c.keyDraft.Get())
+	rawDraft := c.keyDraft.Get()
+	draft := proxy.NormalizeAPIKey(rawDraft)
+	if draft != rawDraft {
+		c.keyDraft.Set(draft)
+	}
 	if draft == "" {
 		c.validation.Set(Validation{Phase: ValidationFailed, Message: "请先粘贴 OpenCode Go 密钥"})
 		return
@@ -411,6 +415,7 @@ func (c *Controller) submitKey() {
 			return
 		}
 		if err != nil {
+			c.logf("key validation failed: %v (len=%d)", err, len(draft))
 			c.post(func() {
 				if c.keyGen.Load() == gen {
 					c.validation.Set(Validation{Phase: ValidationFailed, Message: keyErrorText(err)})
@@ -420,6 +425,7 @@ func (c *Controller) submitKey() {
 		}
 		nextAccounts := append(existing, newAccount)
 		if err := c.cfg.Store.Save(proxy.KeysFromAccounts(nextAccounts)); err != nil {
+			c.logf("key save failed: %v", err)
 			c.post(func() {
 				if c.keyGen.Load() == gen {
 					c.validation.Set(Validation{Phase: ValidationFailed, Message: "保存到钥匙串失败：" + err.Error()})
@@ -430,6 +436,7 @@ func (c *Controller) submitKey() {
 		if c.baseCtx.Err() != nil || c.keyGen.Load() != gen {
 			return
 		}
+		c.logf("key validated: models=%d len=%d", info.Models, len(draft))
 		message := "已验证"
 		if info.Models > 0 {
 			message = fmt.Sprintf("已验证 · %d 个模型可用", info.Models)
