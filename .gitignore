@@ -1,0 +1,5 @@
+.nsgo/
+dist/
+.pi/
+.DS_Store
+*.log
