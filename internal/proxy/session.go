@@ -124,11 +124,16 @@ func randomSession() string {
 func prepareSessionRoute(r *http.Request) string {
 	root := strings.TrimSpace(r.Header.Get("x-ocgo-session"))
 	clientSession := strings.TrimSpace(r.Header.Get("x-opencode-session"))
+	if root != "" && clientSession != "" {
+		return root
+	}
 	nativeSession := ""
-	for _, name := range []string{"session-id", "x-session-id", "x-session-affinity"} {
-		if value := strings.TrimSpace(r.Header.Get(name)); value != "" {
-			nativeSession = value
-			break
+	if clientSession == "" {
+		for _, name := range []string{"session-id", "x-session-id", "x-session-affinity"} {
+			if value := strings.TrimSpace(r.Header.Get(name)); value != "" {
+				nativeSession = value
+				break
+			}
 		}
 	}
 	generated := ""

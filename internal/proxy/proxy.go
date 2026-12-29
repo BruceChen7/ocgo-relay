@@ -42,7 +42,19 @@ type Server struct {
 	ln   net.Listener
 }
 
-type accountContextKey struct{}
+func defaultUpstreamTransport() *http.Transport {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 64
+	transport.IdleConnTimeout = 5 * time.Minute
+	transport.ForceAttemptHTTP2 = true
+	return transport
+}
 
 func New(cfg Config) (*Server, error) {
 	if cfg.ListenAddr == "" {
@@ -59,7 +71,7 @@ func New(cfg Config) (*Server, error) {
 	s.router = NewRouter(cfg.Bindings, cfg.Logf)
 	transport := cfg.Transport
 	if transport == nil {
-		transport = http.DefaultTransport
+		transport = defaultUpstreamTransport()
 	}
 	s.reverse = &httputil.ReverseProxy{
 		Transport:     transport,
@@ -200,10 +212,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "尚未配置 OpenCode Go 密钥")
 		return
 	}
-	ctx := context.WithValue(r.Context(), accountContextKey{}, account)
+	r.Header.Set("Authorization", "Bearer "+account.APIKey)
+	r.Header.Del("x-api-key")
+	r.Header.Del("x-ocgo-session")
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w}
-	s.reverse.ServeHTTP(rec, r.WithContext(ctx))
+	s.reverse.ServeHTTP(rec, r)
 	status := rec.status
 	if status == 0 {
 		status = http.StatusOK
@@ -220,15 +234,8 @@ func (s *Server) rewrite(pr *httputil.ProxyRequest) {
 	target.Path = joinURLPath(s.upstream.Path, mapped)
 	target.RawPath = ""
 	target.RawQuery = pr.In.URL.RawQuery
-	account, ok := pr.In.Context().Value(accountContextKey{}).(Account)
-	if !ok || account.APIKey == "" {
-		panic(http.ErrAbortHandler)
-	}
 	pr.Out.URL = &target
 	pr.Out.Host = s.upstream.Host
-	pr.Out.Header.Set("Authorization", "Bearer "+account.APIKey)
-	pr.Out.Header.Del("x-api-key")
-	pr.Out.Header.Del("x-ocgo-session")
 	pr.Out.Header.Set("User-Agent", DefaultUserAgent)
 }
 

@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -99,6 +101,34 @@ func TestRouterDistributesNewSessions(t *testing.T) {
 	}
 	if len(counts) != 2 {
 		t.Fatalf("new sessions were not distributed across accounts: %v", counts)
+	}
+}
+
+func TestRouterConcurrentNewSessionsPersist(t *testing.T) {
+	store := &memoryBindings{}
+	router := NewRouter(store, nil)
+	router.SetAccounts(testAccounts())
+	const workers = 64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			if _, ok := router.Resolve(fmt.Sprintf("session-%d", i)); !ok {
+				t.Errorf("Resolve(session-%d) failed", i)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	bindings := router.Bindings()
+	if len(bindings) != workers {
+		t.Fatalf("bindings = %d, want %d", len(bindings), workers)
+	}
+	if len(store.bindings) != workers {
+		t.Fatalf("persisted bindings = %d, want %d", len(store.bindings), workers)
 	}
 }
 

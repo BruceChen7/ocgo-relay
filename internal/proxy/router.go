@@ -108,12 +108,15 @@ func (s FileBindingStore) Save(bindings map[string]string) error {
 }
 
 type Router struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
+	saveMu   sync.Mutex
 	accounts []Account
 	byID     map[string]Account
 	bindings map[string]string
 	store    BindingStore
 	logf     func(format string, args ...any)
+	rev      uint64
+	savedRev uint64
 }
 
 func NewRouter(store BindingStore, logf func(format string, args ...any)) *Router {
@@ -160,7 +163,6 @@ func (r *Router) SetAccounts(accounts []Account) {
 	sort.Slice(clean, func(i, j int) bool { return clean[i].ID < clean[j].ID })
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.accounts = clean
 	r.byID = make(map[string]Account, len(clean))
 	for _, account := range clean {
@@ -174,22 +176,42 @@ func (r *Router) SetAccounts(accounts []Account) {
 		}
 	}
 	if changed {
-		r.saveLocked()
+		r.rev++
+	}
+	r.mu.Unlock()
+	if changed {
+		r.persist()
 	}
 }
 
 func (r *Router) Resolve(stickyKey string) (Account, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	stickyKey = strings.TrimSpace(stickyKey)
+	r.mu.RLock()
 	if len(r.accounts) == 0 {
+		r.mu.RUnlock()
 		return Account{}, false
 	}
-	stickyKey = strings.TrimSpace(stickyKey)
 	if stickyKey == "" {
-		return r.accounts[0], true
+		account := r.accounts[0]
+		r.mu.RUnlock()
+		return account, true
 	}
 	if accountID, ok := r.bindings[stickyKey]; ok {
 		if account, ok := r.byID[accountID]; ok {
+			r.mu.RUnlock()
+			return account, true
+		}
+	}
+	r.mu.RUnlock()
+
+	r.mu.Lock()
+	if len(r.accounts) == 0 {
+		r.mu.Unlock()
+		return Account{}, false
+	}
+	if accountID, ok := r.bindings[stickyKey]; ok {
+		if account, ok := r.byID[accountID]; ok {
+			r.mu.Unlock()
 			return account, true
 		}
 		delete(r.bindings, stickyKey)
@@ -197,13 +219,15 @@ func (r *Router) Resolve(stickyKey string) (Account, bool) {
 	index := int(hashStickyKey(stickyKey) % uint32(len(r.accounts)))
 	account := r.accounts[index]
 	r.bindings[stickyKey] = account.ID
-	r.saveLocked()
+	r.rev++
+	r.mu.Unlock()
+	r.persist()
 	return account, true
 }
 
 func (r *Router) Bindings() map[string]string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	out := make(map[string]string, len(r.bindings))
 	for session, accountID := range r.bindings {
 		out[session] = accountID
@@ -211,17 +235,32 @@ func (r *Router) Bindings() map[string]string {
 	return out
 }
 
-func (r *Router) saveLocked() {
+func (r *Router) persist() {
 	if r.store == nil {
 		return
 	}
+	r.saveMu.Lock()
+	defer r.saveMu.Unlock()
+	r.mu.RLock()
+	if r.rev <= r.savedRev {
+		r.mu.RUnlock()
+		return
+	}
+	rev := r.rev
 	snapshot := make(map[string]string, len(r.bindings))
 	for session, accountID := range r.bindings {
 		snapshot[session] = accountID
 	}
+	r.mu.RUnlock()
 	if err := r.store.Save(snapshot); err != nil {
 		r.logf("bindings save: %v", err)
+		return
 	}
+	r.mu.Lock()
+	if rev > r.savedRev {
+		r.savedRev = rev
+	}
+	r.mu.Unlock()
 }
 
 func hashStickyKey(stickyKey string) uint32 {

@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -453,6 +455,78 @@ func TestUpstreamFailureReturnsBadGateway(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+}
+
+func TestUpstreamConnectionPoolReusesConnections(t *testing.T) {
+	var opened atomic.Int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	upstream.Start()
+	defer upstream.Close()
+
+	gateway, err := New(Config{
+		ListenAddr:      "127.0.0.1:0",
+		UpstreamBaseURL: upstream.URL + "/inference/go",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	gateway.SetAPIKey("oc_sk_test")
+	if err := gateway.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = gateway.Stop(ctx)
+	})
+
+	client := &http.Client{Transport: &http.Transport{MaxIdleConns: 32, MaxIdleConnsPerHost: 32}}
+	defer client.CloseIdleConnections()
+	const workers = 8
+	for wave := 0; wave < 3; wave++ {
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		start := make(chan struct{})
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				req, err := http.NewRequest(http.MethodPost, "http://"+gateway.Addr()+"/chat/completions", strings.NewReader(`{"model":"glm-5.3"}`))
+				if err != nil {
+					errCh <- err
+					return
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("x-opencode-session", "pool-session")
+				resp, err := client.Do(req)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("request failed: %v", err)
+		}
+	}
+	if got := opened.Load(); got > workers {
+		t.Fatalf("opened %d upstream connections across 3 waves of %d concurrent requests, want at most %d", got, workers, workers)
 	}
 }
 
