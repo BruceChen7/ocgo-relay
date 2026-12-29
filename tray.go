@@ -43,8 +43,23 @@ func (c *Controller) trayMenu() []desktop.MenuItem {
 	}
 }
 
+func (c *Controller) ensurePanel() *desktop.Window {
+	if c.panel == nil {
+		c.panel = desktop.OpenPanel(c.app, desktop.PanelOptions{
+			Width:       panelWidth,
+			Height:      680,
+			FitContent:  true,
+			Transparent: true,
+			HideOnBlur:  true,
+			Key:         "ocgo-panel",
+		}, c.panelView)
+	}
+	return c.panel
+}
+
 func (c *Controller) togglePanel() {
 	if c.panel == nil {
+		c.showPanel()
 		return
 	}
 	if c.panel.Visible() {
@@ -55,17 +70,19 @@ func (c *Controller) togglePanel() {
 }
 
 func (c *Controller) showPanel() {
-	if c.panel == nil {
+	panel := c.ensurePanel()
+	if panel == nil {
 		return
 	}
+	c.refreshUptime()
 	if c.tray != nil {
 		if bounds, ok := c.tray.ClickBounds(); ok {
-			if err := c.panel.ShowAt(bounds, core.PlaceBottom, core.AlignCenter); err == nil {
+			if err := panel.ShowAt(bounds, core.PlaceBottom, core.AlignCenter); err == nil {
 				return
 			}
 		}
 	}
-	c.panel.Show()
+	panel.Show()
 }
 
 func (c *Controller) showKeyForm() {

@@ -221,8 +221,11 @@ func TestTrayOpensPanelAndKeyMenu(t *testing.T) {
 	app := nsgotest.StartApp(t, func(app *core.Scope) {
 		runApp(app, cfg)
 	}, opts...)
+	if got := len(app.Surfaces()); got != 1 {
+		t.Fatalf("surfaces before opening panel = %d, want tray only", got)
+	}
 	app.ClickTray("index:0", core.MouseButtonLeft)
-	panel := app.Surface("index:0")
+	panel := app.Surface("id:panel-root")
 	panel.WaitFor("text:尚未配置密钥", 2*time.Second)
 
 	app.ClickTray("index:0", core.MouseButtonRight)

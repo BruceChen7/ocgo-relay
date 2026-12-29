@@ -139,8 +139,6 @@ type Controller struct {
 	startedUnix  atomic.Int64
 	loginTouched atomic.Bool
 	keyGen       atomic.Int64
-	tickStop     chan struct{}
-	tickDone     chan struct{}
 
 	panel *desktop.Window
 	tray  *desktop.Tray
@@ -219,7 +217,6 @@ func (c *Controller) Start() {
 			}
 		})
 	})
-	c.startUptimeTicker()
 	go c.loadKey()
 }
 
@@ -227,11 +224,6 @@ func (c *Controller) post(fn func()) { c.app.Post(fn) }
 
 func (c *Controller) shutdown() {
 	c.baseCancel()
-	if c.tickStop != nil {
-		close(c.tickStop)
-		<-c.tickDone
-		c.tickStop = nil
-	}
 	if c.proxy != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		_ = c.proxy.Stop(ctx)
@@ -502,31 +494,13 @@ func (c *Controller) quit() {
 	c.app.Quit()
 }
 
-func (c *Controller) startUptimeTicker() {
-	c.tickStop = make(chan struct{})
-	c.tickDone = make(chan struct{})
-	go func() {
-		defer close(c.tickDone)
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				start := c.startedUnix.Load()
-				if start == 0 {
-					continue
-				}
-				text := formatUptime(time.Since(time.Unix(start, 0)))
-				c.post(func() {
-					if c.startedUnix.Load() != 0 {
-						c.uptime.Set(text)
-					}
-				})
-			case <-c.tickStop:
-				return
-			}
-		}
-	}()
+func (c *Controller) refreshUptime() {
+	start := c.startedUnix.Load()
+	if start == 0 {
+		c.uptime.Set("")
+		return
+	}
+	c.uptime.Set(formatUptime(time.Since(time.Unix(start, 0))))
 }
 
 func formatUptime(d time.Duration) string {

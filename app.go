@@ -23,14 +23,6 @@ func App(app *core.Scope) {
 
 func runApp(app *core.Scope, cfg controllerConfig) *Controller {
 	c := NewController(app, cfg)
-	c.panel = desktop.OpenPanel(app, desktop.PanelOptions{
-		Width:       panelWidth,
-		Height:      680,
-		FitContent:  true,
-		Transparent: true,
-		HideOnBlur:  true,
-		Key:         "ocgo-panel",
-	}, c.panelView)
 	c.tray = desktop.NewTray(app, desktop.TrayOptions{
 		Tooltip: "OCGo Relay",
 		Width:   32,
