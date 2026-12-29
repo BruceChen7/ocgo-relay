@@ -54,6 +54,23 @@ export ANTHROPIC_AUTH_TOKEN=local
 
 端点：`POST /anthropic/v1/messages`（也兼容 `POST /v1/messages`）。
 
+### Pi
+
+在 `~/.pi/agent/models.json` 中把内置 `opencode-go` provider 指向本地网关（保留 Pi 原有的模型和认证配置）：
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "opencode-go": {
+      "baseUrl": "http://127.0.0.1:8787"
+    }
+  }
+}
+```
+
+之后照常运行 `pi` 并选择 `opencode-go/...` 模型即可。主会话和 pi-kit 子代理会固定使用同一个 Key；不同新会话会分配到不同 Key。Pi 的 `auth.json` 可以保持原样，本地网关会用自己保存的 Key 覆盖上游认证。
+
 ## 托盘菜单
 
 - 左侧点击图标：打开控制面板，可启停代理、复制本地端点、管理密钥、设置登录时启动、打开日志或退出。

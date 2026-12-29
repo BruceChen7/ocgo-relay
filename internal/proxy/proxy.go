@@ -234,6 +234,12 @@ func (s *Server) rewrite(pr *httputil.ProxyRequest) {
 
 func upstreamPath(path string) (string, bool) {
 	switch {
+	case path == "/chat/completions":
+		return "/openai/v1/chat/completions", true
+	case path == "/responses":
+		return "/openai/v1/responses", true
+	case strings.HasPrefix(path, "/models/"):
+		return "/google/v1beta" + path, true
 	case path == "/v1/models":
 		return "/v1/models", true
 	case path == "/v1/messages" || strings.HasPrefix(path, "/v1/messages/"):

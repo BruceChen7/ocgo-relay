@@ -121,7 +121,10 @@ func TestRoutesAndRewritesAuth(t *testing.T) {
 		needsBody bool
 	}{
 		{"/v1/chat/completions", "/inference/go/openai/v1/chat/completions", http.MethodPost, true},
+		{"/chat/completions", "/inference/go/openai/v1/chat/completions", http.MethodPost, true},
 		{"/v1/responses", "/inference/go/openai/v1/responses", http.MethodPost, true},
+		{"/responses", "/inference/go/openai/v1/responses", http.MethodPost, true},
+		{"/models/gemini-4-argon:streamGenerateContent", "/inference/go/google/v1beta/models/gemini-4-argon:streamGenerateContent", http.MethodPost, true},
 		{"/v1/models", "/inference/go/v1/models", http.MethodGet, false},
 		{"/anthropic/v1/messages", "/inference/go/anthropic/v1/messages", http.MethodPost, true},
 		{"/v1/messages", "/inference/go/anthropic/v1/messages", http.MethodPost, true},
