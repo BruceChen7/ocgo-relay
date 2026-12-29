@@ -21,7 +21,7 @@ const (
 	appVersion    = "0.1.0"
 	secretAccount = "opencode-go-api-key"
 	consoleURL    = "https://opencode.ai/console"
-	panelWidth    = 360
+	panelWidth    = 380
 )
 
 type ProxyPhase string
@@ -96,9 +96,13 @@ type Controller struct {
 	notice        *core.Signal[string]
 	copied        *core.Signal[bool]
 
-	startedUnix atomic.Int64
-	tickStop    chan struct{}
-	tickDone    chan struct{}
+	baseCtx      context.Context
+	baseCancel   context.CancelFunc
+	startedUnix  atomic.Int64
+	loginTouched atomic.Bool
+	keyGen       atomic.Int64
+	tickStop     chan struct{}
+	tickDone     chan struct{}
 
 	panel *desktop.Window
 	tray  *desktop.Tray
@@ -117,9 +121,12 @@ func NewController(app *core.Scope, cfg controllerConfig) *Controller {
 			return proxy.ValidateKey(ctx, base, key, nil)
 		}
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	c := &Controller{
 		app:           app,
 		cfg:           cfg,
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
 		logf:          cfg.Logf,
 		endpoint:      "http://" + cfg.ListenAddr,
 		phase:         core.NewSignal(app, PhaseLoading),
@@ -140,6 +147,18 @@ func NewController(app *core.Scope, cfg controllerConfig) *Controller {
 		ListenAddr:      cfg.ListenAddr,
 		UpstreamBaseURL: cfg.UpstreamBaseURL,
 		Logf:            c.logf,
+		OnError: func(err error) {
+			c.post(func() {
+				phase := c.phase.Get()
+				if phase != PhaseRunning && phase != PhaseStarting {
+					return
+				}
+				c.startedUnix.Store(0)
+				c.uptime.Set("")
+				c.phase.Set(PhaseStopped)
+				c.notice.Set("代理已停止：" + friendlyListenError(err))
+			})
+		},
 	})
 	if err != nil {
 		c.logf("init proxy: %v", err)
@@ -154,7 +173,11 @@ func NewController(app *core.Scope, cfg controllerConfig) *Controller {
 func (c *Controller) Start() {
 	c.app.Cleanup(c.shutdown)
 	desktop.LaunchAtLogin(c.app, func(on bool) {
-		c.post(func() { c.launchAtLogin.Set(on) })
+		c.post(func() {
+			if !c.loginTouched.Load() {
+				c.launchAtLogin.Set(on)
+			}
+		})
 	})
 	c.startUptimeTicker()
 	go c.loadKey()
@@ -163,6 +186,7 @@ func (c *Controller) Start() {
 func (c *Controller) post(fn func()) { c.app.Post(fn) }
 
 func (c *Controller) shutdown() {
+	c.baseCancel()
 	if c.tickStop != nil {
 		close(c.tickStop)
 		<-c.tickDone
@@ -234,6 +258,12 @@ func (c *Controller) beginStart() {
 				c.notice.Set("启动代理失败：" + friendlyListenError(err))
 				return
 			}
+			if !c.proxy.Running() {
+				c.startedUnix.Store(0)
+				c.uptime.Set("")
+				c.phase.Set(PhaseStopped)
+				return
+			}
 			c.startedUnix.Store(time.Now().Unix())
 			c.uptime.Set(formatUptime(0))
 			c.phase.Set(PhaseRunning)
@@ -260,6 +290,7 @@ func (c *Controller) beginStop() {
 }
 
 func (c *Controller) openKeyForm() {
+	c.keyGen.Add(1)
 	c.keyDraft.Set("")
 	c.keyVisible.Set(false)
 	c.keyFocused.Set(false)
@@ -269,6 +300,7 @@ func (c *Controller) openKeyForm() {
 }
 
 func (c *Controller) closeKeyForm() {
+	c.keyGen.Add(1)
 	c.view.Set(ViewHome)
 	c.validation.Set(Validation{})
 	c.keyVisible.Set(false)
@@ -291,20 +323,31 @@ func (c *Controller) submitKey() {
 		return
 	}
 	c.validation.Set(Validation{Phase: ValidationChecking, Message: "正在验证密钥…"})
+	gen := c.keyGen.Load()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(c.baseCtx, 20*time.Second)
 		defer cancel()
 		info, err := c.cfg.Validate(ctx, draft)
+		if c.baseCtx.Err() != nil || c.keyGen.Load() != gen {
+			return
+		}
 		if err != nil {
 			c.post(func() {
-				c.validation.Set(Validation{Phase: ValidationFailed, Message: keyErrorText(err)})
+				if c.keyGen.Load() == gen {
+					c.validation.Set(Validation{Phase: ValidationFailed, Message: keyErrorText(err)})
+				}
 			})
 			return
 		}
 		if err := c.cfg.Store.Save(draft); err != nil {
 			c.post(func() {
-				c.validation.Set(Validation{Phase: ValidationFailed, Message: "保存到钥匙串失败：" + err.Error()})
+				if c.keyGen.Load() == gen {
+					c.validation.Set(Validation{Phase: ValidationFailed, Message: "保存到钥匙串失败：" + err.Error()})
+				}
 			})
+			return
+		}
+		if c.baseCtx.Err() != nil || c.keyGen.Load() != gen {
 			return
 		}
 		if c.proxy != nil {
@@ -315,6 +358,9 @@ func (c *Controller) submitKey() {
 			message = fmt.Sprintf("已验证 · %d 个模型可用", info.Models)
 		}
 		c.post(func() {
+			if c.keyGen.Load() != gen {
+				return
+			}
 			c.validation.Set(Validation{Phase: ValidationOK, Message: message})
 			c.view.Set(ViewHome)
 			c.keyDraft.Set("")
@@ -358,6 +404,7 @@ func (c *Controller) openLog() {
 }
 
 func (c *Controller) toggleLaunchAtLogin() {
+	c.loginTouched.Store(true)
 	on := !c.launchAtLogin.Get()
 	c.launchAtLogin.Set(on)
 	desktop.SetLaunchAtLogin(c.app, on)

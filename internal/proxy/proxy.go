@@ -26,6 +26,7 @@ type Config struct {
 	UpstreamBaseURL string
 	Transport       http.RoundTripper
 	Logf            func(format string, args ...any)
+	OnError         func(error)
 }
 
 type Server struct {
@@ -33,10 +34,11 @@ type Server struct {
 	upstream *url.URL
 	reverse  *httputil.ReverseProxy
 
-	mu  sync.Mutex
-	key string
-	srv *http.Server
-	ln  net.Listener
+	opMu sync.Mutex
+	mu   sync.Mutex
+	key  string
+	srv  *http.Server
+	ln   net.Listener
 }
 
 func New(cfg Config) (*Server, error) {
@@ -80,9 +82,12 @@ func (s *Server) apiKey() string {
 }
 
 func (s *Server) Start() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.srv != nil {
+	running := s.srv != nil
+	s.mu.Unlock()
+	if running {
 		return nil
 	}
 	ln, err := net.Listen("tcp", s.cfg.ListenAddr)
@@ -93,28 +98,35 @@ func (s *Server) Start() error {
 		Handler:           http.HandlerFunc(s.handle),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	s.mu.Lock()
 	s.ln = ln
 	s.srv = srv
+	s.mu.Unlock()
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			s.logf("server stopped: %v", err)
-			s.mu.Lock()
-			if s.srv == srv {
-				s.srv = nil
-				s.ln = nil
-			}
-			s.mu.Unlock()
+		err := srv.Serve(ln)
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			return
+		}
+		s.logf("server stopped: %v", err)
+		s.mu.Lock()
+		if s.srv == srv {
+			s.srv = nil
+			s.ln = nil
+		}
+		s.mu.Unlock()
+		if s.cfg.OnError != nil {
+			s.cfg.OnError(err)
 		}
 	}()
 	return nil
 }
 
 func (s *Server) Stop(ctx context.Context) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
 	srv := s.srv
 	ln := s.ln
-	s.srv = nil
-	s.ln = nil
 	s.mu.Unlock()
 	if srv == nil {
 		return nil
@@ -122,14 +134,20 @@ func (s *Server) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := srv.Shutdown(ctx); err != nil {
+	err := srv.Shutdown(ctx)
+	if err != nil {
 		_ = srv.Close()
-		return err
 	}
 	if ln != nil {
 		_ = ln.Close()
 	}
-	return nil
+	s.mu.Lock()
+	if s.srv == srv {
+		s.srv = nil
+		s.ln = nil
+	}
+	s.mu.Unlock()
+	return err
 }
 
 func (s *Server) Running() bool {
@@ -183,7 +201,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 func (s *Server) rewrite(pr *httputil.ProxyRequest) {
 	mapped, ok := upstreamPath(pr.In.URL.Path)
 	if !ok {
-		return
+		panic(http.ErrAbortHandler)
 	}
 	target := *s.upstream
 	target.Path = joinURLPath(s.upstream.Path, mapped)

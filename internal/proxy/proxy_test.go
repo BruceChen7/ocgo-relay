@@ -24,14 +24,39 @@ type capturedRequest struct {
 	Body          string
 }
 
-func newTestGateway(t *testing.T, handler http.HandlerFunc) (*Server, *[]capturedRequest, *httptest.Server) {
+type captureLog struct {
+	mu    sync.Mutex
+	items []capturedRequest
+}
+
+func (c *captureLog) add(r capturedRequest) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.items = append(c.items, r)
+}
+
+func (c *captureLog) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.items)
+}
+
+func (c *captureLog) last(t *testing.T) capturedRequest {
 	t.Helper()
-	var mu sync.Mutex
-	var captured []capturedRequest
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.items) == 0 {
+		t.Fatal("no captured request")
+	}
+	return c.items[len(c.items)-1]
+}
+
+func newTestGateway(t *testing.T, handler http.HandlerFunc) (*Server, *captureLog, *httptest.Server) {
+	t.Helper()
+	captured := &captureLog{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		captured = append(captured, capturedRequest{
+		captured.add(capturedRequest{
 			Method:        r.Method,
 			Path:          r.URL.Path,
 			RawQuery:      r.URL.RawQuery,
@@ -41,7 +66,6 @@ func newTestGateway(t *testing.T, handler http.HandlerFunc) (*Server, *[]capture
 			UserAgent:     r.Header.Get("User-Agent"),
 			Body:          string(body),
 		})
-		mu.Unlock()
 		handler(w, r)
 	}))
 	t.Cleanup(upstream.Close)
@@ -62,7 +86,7 @@ func newTestGateway(t *testing.T, handler http.HandlerFunc) (*Server, *[]capture
 		defer cancel()
 		_ = gateway.Stop(ctx)
 	})
-	return gateway, &captured, upstream
+	return gateway, captured, upstream
 }
 
 func post(t *testing.T, gateway *Server, path, body string, headers map[string]string) *http.Response {
@@ -101,7 +125,7 @@ func TestRoutesAndRewritesAuth(t *testing.T) {
 		{"/v1/messages", "/inference/go/anthropic/v1/messages", http.MethodPost, true},
 	}
 	for _, tc := range cases {
-		before := len(*captured)
+		before := captured.len()
 		var resp *http.Response
 		if tc.method == http.MethodGet {
 			request, _ := http.NewRequest(http.MethodGet, "http://"+gateway.Addr()+tc.path, nil)
@@ -120,10 +144,10 @@ func TestRoutesAndRewritesAuth(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("%s: status %d", tc.path, resp.StatusCode)
 		}
-		if len(*captured) != before+1 {
-			t.Fatalf("%s: captured %d requests", tc.path, len(*captured)-before)
+		if captured.len() != before+1 {
+			t.Fatalf("%s: captured %d requests", tc.path, captured.len()-before)
 		}
-		got := (*captured)[len(*captured)-1]
+		got := captured.last(t)
 		if got.Path != tc.upstream {
 			t.Errorf("%s: upstream path = %q, want %q", tc.path, got.Path, tc.upstream)
 		}
@@ -147,7 +171,7 @@ func TestQueryAndSessionHeaders(t *testing.T) {
 
 	resp := post(t, gateway, "/v1/chat/completions?trace=1", body, map[string]string{"User-Agent": "TestClient/1.0", "x-opencode-session": "ses_explicit"})
 	_ = resp.Body.Close()
-	got := (*captured)[len(*captured)-1]
+	got := captured.last(t)
 	if got.RawQuery != "trace=1" {
 		t.Errorf("RawQuery = %q", got.RawQuery)
 	}
@@ -160,14 +184,14 @@ func TestQueryAndSessionHeaders(t *testing.T) {
 
 	resp = post(t, gateway, "/v1/chat/completions", body, nil)
 	_ = resp.Body.Close()
-	first := (*captured)[len(*captured)-1].Session
+	first := captured.last(t).Session
 	if !strings.HasPrefix(first, "ses_") || len(first) != len("ses_")+10 {
 		t.Fatalf("synthesized session = %q", first)
 	}
 
 	resp = post(t, gateway, "/v1/chat/completions", body, nil)
 	_ = resp.Body.Close()
-	second := (*captured)[len(*captured)-1].Session
+	second := captured.last(t).Session
 	if second != first {
 		t.Errorf("same conversation changed session: %q -> %q", first, second)
 	}
@@ -175,7 +199,7 @@ func TestQueryAndSessionHeaders(t *testing.T) {
 	other := `{"model":"glm-5.3","messages":[{"role":"user","content":"another question"}]}`
 	resp = post(t, gateway, "/v1/chat/completions", other, nil)
 	_ = resp.Body.Close()
-	third := (*captured)[len(*captured)-1].Session
+	third := captured.last(t).Session
 	if third == first {
 		t.Errorf("different conversation reused session %q", first)
 	}
@@ -286,6 +310,28 @@ func TestValidateKey(t *testing.T) {
 
 	if _, err := ValidateKey(ctx, base, "bad", server.Client()); !errors.Is(err, ErrInvalidKey) {
 		t.Errorf("bad key error = %v", err)
+	}
+}
+
+func TestUpstreamFailureReturnsBadGateway(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	target := upstream.URL
+	upstream.Close()
+	gateway, err := New(Config{ListenAddr: "127.0.0.1:0", UpstreamBaseURL: target + "/inference/go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway.SetAPIKey("oc_sk_test")
+	if err := gateway.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	t.Cleanup(func() { _ = gateway.Stop(ctx) })
+	resp := post(t, gateway, "/v1/chat/completions", `{"model":"glm-5.3"}`, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
 	}
 }
 

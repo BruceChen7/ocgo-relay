@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-const maxSessionProbeBytes = 32 << 20
+const maxSessionProbeBytes = 4 << 20
 
 type sessionProbe struct {
 	SessionID      string `json:"session_id"`
@@ -126,7 +126,8 @@ func ensureSessionHeader(r *http.Request) {
 		return
 	}
 	var body []byte
-	if r.Body != nil {
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if r.Body != nil && r.ContentLength <= maxSessionProbeBytes && (ct == "" || strings.Contains(ct, "json")) {
 		body = peekAndRestoreBody(r, maxSessionProbeBytes)
 	}
 	r.Header.Set("x-opencode-session", SessionIDFor(body))

@@ -40,7 +40,7 @@ func (c *Controller) panelView(cx *core.Scope) core.Node {
 	cx.OnKey("mod+,", c.openKeyForm)
 	return core.View{
 		TestID: "panel-root",
-		Style:  core.Style{Width: core.Pt(panelWidth), Padding: core.All(12)},
+		Style:  core.Style{Width: core.Pt(panelWidth), Padding: core.All(22)},
 		Children: []core.Node{
 			core.View{
 				TestID: "panel-card",
@@ -53,7 +53,7 @@ func (c *Controller) panelView(cx *core.Scope) core.Node {
 					BorderColor:  colCardBorder,
 					CornerRadius: 14,
 					Shadows: []core.BoxShadow{
-						{Offset: core.Point{Y: 10}, Blur: 24, Spread: -6, Color: core.RGBA(0x000000, 0.45)},
+						{Offset: core.Point{Y: 6}, Blur: 18, Spread: -5, Color: core.RGBA(0x000000, 0.45)},
 					},
 				},
 				Children: []core.Node{
@@ -92,7 +92,7 @@ func (c *Controller) homeView() core.Node {
 			},
 			divider(),
 			c.menuRow("menu-key", "OpenCode Go 密钥…", "⌘,", c.openKeyForm, nil),
-			c.menuRow("menu-login", "登录时启动", "", nil, c.loginCheck()),
+			c.menuRow("menu-login", "登录时启动", "", c.toggleLaunchAtLogin, c.loginCheck()),
 			c.menuRow("menu-logs", "打开日志…", "⌘L", c.openLog, nil),
 			core.View{Style: core.Style{Height: core.Pt(1), Background: colDivider, Margin: core.Edges{Top: 4, Bottom: 4}}},
 			c.menuRow("menu-quit", "退出 OCGo Relay", "⌘Q", c.quit, nil),
@@ -420,6 +420,7 @@ func (c *Controller) noticeBox() core.Node {
 		},
 		Children: []core.Node{
 			core.Text{
+				TestID:      "notice-text",
 				ContentFunc: c.notice.Get,
 				Style:       core.Style{FontSize: 10.5, LineHeight: 15, Color: colDangerText},
 			},

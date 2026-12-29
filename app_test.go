@@ -17,21 +17,26 @@ import (
 func TestMain(m *testing.M) { nsgotest.Main(m) }
 
 type fakeStore struct {
-	mu    sync.Mutex
-	key   string
-	has   bool
-	saves int
+	mu      sync.Mutex
+	key     string
+	has     bool
+	saves   int
+	loadErr error
+	saveErr error
 }
 
 func (f *fakeStore) Load() (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.key, f.has, nil
+	return f.key, f.has, f.loadErr
 }
 
 func (f *fakeStore) Save(value string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.saveErr != nil {
+		return f.saveErr
+	}
 	f.key = value
 	f.has = true
 	f.saves++
@@ -112,7 +117,9 @@ func TestAddKeyStartsAndControlsProxy(t *testing.T) {
 	app.Type("id:key-input", "oc_sk_test_key")
 	app.Press("id:key-save")
 
-	app.WaitUntil(3*time.Second, func() bool { return app.Find("id:proxy-status").Text == "代理运行中" })
+	app.WaitUntil(3*time.Second, func() bool {
+		return app.Exists("id:proxy-status") && app.Find("id:proxy-status").Text == "代理运行中"
+	})
 	key, saves := store.saved()
 	if key != "oc_sk_test_key" || saves != 1 {
 		t.Fatalf("saved key = %q saves=%d", key, saves)
@@ -223,6 +230,56 @@ func TestTrayOpensPanelAndKeyMenu(t *testing.T) {
 	app.ClickTray("index:0", core.MouseButtonRight)
 	app.ChoosePopup("OpenCode Go 密钥…")
 	panel.WaitFor("id:key-input", 2*time.Second)
+}
+
+func TestLoginMenuRowDoesNotPanic(t *testing.T) {
+	store := &fakeStore{key: "oc_sk_existing", has: true}
+	validator := &fakeValidator{}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ctl := NewController(cx, testControllerConfig(store, validator.Validate))
+		ctl.Start()
+		return ctl.panelView(cx)
+	}, nsgotest.Size(420, 760))
+	app.WaitFor("id:menu-login", 2*time.Second)
+	app.Press("id:menu-login")
+	app.Press("id:menu-login")
+	if !app.Exists("id:menu-login") {
+		t.Fatal("panel disappeared after toggling login item")
+	}
+}
+
+func TestStoreSaveErrorShown(t *testing.T) {
+	store := &fakeStore{saveErr: errors.New("keychain locked")}
+	validator := &fakeValidator{info: proxy.KeyInfo{Models: 34}}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ctl := NewController(cx, testControllerConfig(store, validator.Validate))
+		ctl.Start()
+		return ctl.panelView(cx)
+	}, nsgotest.Size(420, 760))
+	app.WaitFor("id:add-key", 2*time.Second)
+	app.Press("id:add-key")
+	app.WaitFor("id:key-input", 2*time.Second)
+	app.Type("id:key-input", "oc_sk_test_key")
+	app.Press("id:key-save")
+	app.WaitUntil(2*time.Second, func() bool {
+		return app.Find("id:key-validation-text").Text == "保存到钥匙串失败：keychain locked"
+	})
+	if !app.Exists("id:key-input") {
+		t.Fatal("key form should stay open after save failure")
+	}
+}
+
+func TestStoreLoadErrorShown(t *testing.T) {
+	store := &fakeStore{loadErr: errors.New("keychain denied")}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ctl := NewController(cx, testControllerConfig(store, (&fakeValidator{}).Validate))
+		ctl.Start()
+		return ctl.panelView(cx)
+	}, nsgotest.Size(420, 760))
+	app.WaitFor("id:notice", 2*time.Second)
+	if got := app.Find("id:notice-text").Text; got == "" {
+		t.Fatal("notice should mention keychain read failure")
+	}
 }
 
 func TestKeyErrorTextMapping(t *testing.T) {
