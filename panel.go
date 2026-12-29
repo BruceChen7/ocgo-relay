@@ -114,8 +114,14 @@ func (c *Controller) keyFormView() core.Node {
 				},
 				Children: []core.Node{
 					core.Text{
-						Content: "添加 OpenCode Go 密钥",
-						Style:   core.Style{FontSize: 12.5, LineHeight: 16, FontWeight: core.FontWeightSemibold, Color: colInk},
+						TestID: "key-title",
+						ContentFunc: func() string {
+							if len(c.accounts.Get()) > 0 {
+								return "OpenCode Go 密钥"
+							}
+							return "添加 OpenCode Go 密钥"
+						},
+						Style: core.Style{FontSize: 12.5, LineHeight: 16, FontWeight: core.FontWeightSemibold, Color: colInk},
 					},
 					base.Button{
 						TestID:  "key-open-console",
@@ -136,8 +142,25 @@ func (c *Controller) keyFormView() core.Node {
 				},
 			},
 			core.Text{
-				Content: "在 OpenCode Console → API keys 创建个人密钥，以 oc_sk_ 开头；粘贴后验证并保存。",
-				Style:   core.Style{FontSize: 10.5, LineHeight: 15, Color: colMuted, Margin: core.Edges{Top: 5}},
+				ContentFunc: func() string {
+					if len(c.accounts.Get()) > 0 {
+						return "同一会话（含子代理）固定使用同一个 Key；新会话自动分配到不同 Key。"
+					}
+					return "在 OpenCode Console → API keys 创建个人密钥，以 oc_sk_ 开头。"
+				},
+				Style: core.Style{FontSize: 10.5, LineHeight: 15, Color: colMuted, Margin: core.Edges{Top: 5}},
+			},
+			core.Show{
+				When: func() bool { return len(c.accounts.Get()) > 0 },
+				Then: func(*core.Scope) core.Node {
+					return core.View{
+						TestID: "account-section",
+						Children: []core.Node{
+							core.Dynamic(func(*core.Scope) core.Node { return c.accountList() }),
+							divider(),
+						},
+					}
+				},
 			},
 			core.View{
 				Style: core.Style{
@@ -198,9 +221,61 @@ func (c *Controller) keyFormView() core.Node {
 			},
 			c.validationRow(),
 			c.saveKeyButton(),
-			noteLine(lucide.Lock(), "仅保存在本机钥匙串，保存后自动启动代理", core.Edges{Top: 9}),
+			noteLine(lucide.Lock(), "仅保存在本机钥匙串；每个会话固定使用一个 Key", core.Edges{Top: 9}),
 		},
 	}
+}
+
+func (c *Controller) accountList() core.Node {
+	accounts := c.accounts.Get()
+	rows := make([]core.Node, 0, len(accounts))
+	for _, account := range accounts {
+		account := account
+		rowChildren := []core.Node{
+			core.Text{
+				TestID:  "account-key-" + account.ID,
+				Content: maskKey(account.APIKey),
+				Style:   core.Style{FontFamily: core.FontMonospace, FontSize: 10.5, LineHeight: 14, Color: colInk},
+			},
+			core.View{Style: core.Style{FlexGrow: 1}},
+		}
+		if len(accounts) > 1 {
+			rowChildren = append(rowChildren, base.Button{
+				TestID:  "account-remove-" + account.ID,
+				Label:   "移除 Key",
+				OnPress: func(core.PressEvent) { c.removeAccount(account.ID) },
+				Style: core.Style{
+					Width:          core.Pt(24),
+					Height:         core.Pt(24),
+					CornerRadius:   6,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifyCenter,
+					Hover:          &core.Style{Background: colHover},
+				},
+				Children: []core.Node{
+					core.Icon{SVG: lucide.X(), Style: core.Style{Width: core.Pt(12), Height: core.Pt(12), Color: colMuted}},
+				},
+			})
+		} else {
+			rowChildren = append(rowChildren, core.Text{Content: "已保存", Style: core.Style{FontSize: 8.5, LineHeight: 11, Color: colFaint}})
+		}
+		rows = append(rows, core.View{
+			Style: core.Style{
+				Direction:    core.Row,
+				AlignItems:   core.AlignCenter,
+				Gap:          8,
+				Height:       core.Pt(32),
+				Padding:      core.Edges{Left: 9, Right: 5},
+				Background:   colInset,
+				BorderWidth:  1,
+				BorderColor:  colInsetBorder,
+				CornerRadius: 8,
+				Margin:       core.Edges{Bottom: 5},
+			},
+			Children: rowChildren,
+		})
+	}
+	return core.View{TestID: "account-list", Style: core.Style{Margin: core.Edges{Top: 9}}, Children: rows}
 }
 
 func (c *Controller) header(keyForm bool) core.Node {
@@ -572,6 +647,9 @@ func (c *Controller) saveKeyButton() core.Node {
 	label := func() string {
 		if disabled() {
 			return "正在验证…"
+		}
+		if len(c.accounts.Get()) > 0 {
+			return "验证并添加"
 		}
 		return "验证并保存"
 	}

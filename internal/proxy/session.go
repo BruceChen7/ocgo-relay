@@ -120,17 +120,41 @@ func randomSession() string {
 	return "ses_" + hex.EncodeToString(buf[:])
 }
 
-// ensureSessionHeader guarantees an x-opencode-session header, preserving a client-supplied one.
-func ensureSessionHeader(r *http.Request) {
-	if strings.TrimSpace(r.Header.Get("x-opencode-session")) != "" {
-		return
+// prepareSessionRoute ensures an upstream x-opencode-session header and returns the sticky routing key.
+func prepareSessionRoute(r *http.Request) string {
+	root := strings.TrimSpace(r.Header.Get("x-ocgo-session"))
+	clientSession := strings.TrimSpace(r.Header.Get("x-opencode-session"))
+	nativeSession := ""
+	for _, name := range []string{"session-id", "x-session-id", "x-session-affinity"} {
+		if value := strings.TrimSpace(r.Header.Get(name)); value != "" {
+			nativeSession = value
+			break
+		}
 	}
-	var body []byte
-	ct := strings.ToLower(r.Header.Get("Content-Type"))
-	if r.Body != nil && r.ContentLength <= maxSessionProbeBytes && (ct == "" || strings.Contains(ct, "json")) {
-		body = peekAndRestoreBody(r, maxSessionProbeBytes)
+	generated := ""
+	if clientSession == "" {
+		if nativeSession != "" {
+			generated = stableSession("native:" + nativeSession)
+		} else {
+			var body []byte
+			ct := strings.ToLower(r.Header.Get("Content-Type"))
+			if r.Body != nil && r.ContentLength <= maxSessionProbeBytes && (ct == "" || strings.Contains(ct, "json")) {
+				body = peekAndRestoreBody(r, maxSessionProbeBytes)
+			}
+			generated = SessionIDFor(body)
+		}
+		r.Header.Set("x-opencode-session", generated)
 	}
-	r.Header.Set("x-opencode-session", SessionIDFor(body))
+	if root != "" {
+		return root
+	}
+	if clientSession != "" {
+		return clientSession
+	}
+	if nativeSession != "" {
+		return nativeSession
+	}
+	return generated
 }
 
 // peekAndRestoreBody reads up to limit bytes of the request body and restores the full stream.

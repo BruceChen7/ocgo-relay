@@ -55,7 +55,8 @@ func defaultControllerConfig(app *core.Scope) controllerConfig {
 	return controllerConfig{
 		ListenAddr:      proxy.DefaultListenAddr,
 		UpstreamBaseURL: proxy.DefaultUpstreamBaseURL,
-		Store:           secretKeyStore{secrets: app.Secrets(), account: secretAccount},
+		Store:           secretKeyStore{secrets: app.Secrets()},
+		Bindings:        proxy.FileBindingStore{Path: filepath.Join(app.DataDir(), "bindings.json")},
 		Validate: func(ctx context.Context, key string) (proxy.KeyInfo, error) {
 			return proxy.ValidateKey(ctx, proxy.DefaultUpstreamBaseURL, key, nil)
 		},

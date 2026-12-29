@@ -20,6 +20,7 @@ type capturedRequest struct {
 	Authorization string
 	APIKeyHeader  string
 	Session       string
+	OCGoSession   string
 	UserAgent     string
 	Body          string
 }
@@ -63,6 +64,7 @@ func newTestGateway(t *testing.T, handler http.HandlerFunc) (*Server, *captureLo
 			Authorization: r.Header.Get("Authorization"),
 			APIKeyHeader:  r.Header.Get("x-api-key"),
 			Session:       r.Header.Get("x-opencode-session"),
+			OCGoSession:   r.Header.Get("x-ocgo-session"),
 			UserAgent:     r.Header.Get("User-Agent"),
 			Body:          string(body),
 		})
@@ -202,6 +204,79 @@ func TestQueryAndSessionHeaders(t *testing.T) {
 	third := captured.last(t).Session
 	if third == first {
 		t.Errorf("different conversation reused session %q", first)
+	}
+}
+
+func TestSubagentRequestsShareRootStickyKey(t *testing.T) {
+	gateway, captured, _ := newTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	gateway.SetAccounts([]Account{
+		{ID: "acct_a", APIKey: "oc_sk_key_a"},
+		{ID: "acct_b", APIKey: "oc_sk_key_b"},
+	})
+	body := `{"model":"glm-5.3","messages":[{"role":"user","content":"same conversation"}]}`
+
+	resp := post(t, gateway, "/v1/chat/completions", body, map[string]string{
+		"x-opencode-session": "root-session",
+	})
+	_ = resp.Body.Close()
+	main := captured.last(t)
+
+	resp = post(t, gateway, "/v1/chat/completions", body, map[string]string{
+		"x-ocgo-session":     "root-session",
+		"x-opencode-session": "child-session-a",
+	})
+	_ = resp.Body.Close()
+	childA := captured.last(t)
+	if childA.Authorization != main.Authorization {
+		t.Fatalf("subagent used %q, main session used %q", childA.Authorization, main.Authorization)
+	}
+	if childA.Session != "child-session-a" {
+		t.Fatalf("upstream session = %q, want child-session-a", childA.Session)
+	}
+	if childA.OCGoSession != "" {
+		t.Fatalf("x-ocgo-session leaked upstream: %q", childA.OCGoSession)
+	}
+
+	resp = post(t, gateway, "/v1/chat/completions", body, map[string]string{
+		"x-ocgo-session":     "root-session",
+		"x-opencode-session": "child-session-b",
+	})
+	_ = resp.Body.Close()
+	childB := captured.last(t)
+	if childB.Authorization != main.Authorization {
+		t.Fatalf("second subagent used %q, main session used %q", childB.Authorization, main.Authorization)
+	}
+	if childB.Session != "child-session-b" {
+		t.Fatalf("upstream session = %q, want child-session-b", childB.Session)
+	}
+}
+
+func TestNativeSessionHeaderIsUsedAsStickyKey(t *testing.T) {
+	gateway, captured, _ := newTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	gateway.SetAccounts([]Account{
+		{ID: "acct_a", APIKey: "oc_sk_key_a"},
+		{ID: "acct_b", APIKey: "oc_sk_key_b"},
+	})
+
+	resp := post(t, gateway, "/v1/chat/completions", `{"messages":[{"role":"user","content":"first turn"}]}`, map[string]string{"session-id": "pi-root-session"})
+	_ = resp.Body.Close()
+	first := captured.last(t)
+	resp = post(t, gateway, "/v1/chat/completions", `{"messages":[{"role":"user","content":"second turn"}]}`, map[string]string{"session-id": "pi-root-session"})
+	_ = resp.Body.Close()
+	second := captured.last(t)
+
+	if first.Authorization != second.Authorization {
+		t.Fatalf("native session header did not stick: %q vs %q", first.Authorization, second.Authorization)
+	}
+	if first.Session == "" || second.Session == "" {
+		t.Fatalf("synthesized upstream sessions were empty: %q %q", first.Session, second.Session)
+	}
+	if first.Session != second.Session {
+		t.Fatalf("native session header should synthesize one stable upstream session: %q vs %q", first.Session, second.Session)
 	}
 }
 

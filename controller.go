@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -17,11 +18,12 @@ import (
 )
 
 const (
-	appTitle      = "OCGo Relay"
-	appVersion    = "0.1.0"
-	secretAccount = "opencode-go-api-key"
-	consoleURL    = "https://opencode.ai/console"
-	panelWidth    = 380
+	appTitle            = "OCGo Relay"
+	appVersion          = "0.1.0"
+	secretAccount       = "opencode-go-accounts-v1"
+	legacySecretAccount = "opencode-go-api-key"
+	consoleURL          = "https://opencode.ai/console"
+	panelWidth          = 380
 )
 
 type ProxyPhase string
@@ -60,23 +62,58 @@ type controllerConfig struct {
 	ListenAddr      string
 	UpstreamBaseURL string
 	Store           keyStore
+	Bindings        proxy.BindingStore
 	Validate        func(context.Context, string) (proxy.KeyInfo, error)
 	LogPath         string
 	Logf            func(format string, args ...any)
 }
 
 type keyStore interface {
-	Load() (string, bool, error)
-	Save(value string) error
+	Load() ([]string, error)
+	Save(keys []string) error
 }
 
 type secretKeyStore struct {
 	secrets core.Secrets
-	account string
 }
 
-func (s secretKeyStore) Load() (string, bool, error) { return s.secrets.Get(s.account) }
-func (s secretKeyStore) Save(value string) error     { return s.secrets.Set(s.account, value) }
+func (s secretKeyStore) Load() ([]string, error) {
+	raw, ok, err := s.secrets.Get(secretAccount)
+	if err != nil {
+		return nil, err
+	}
+	if ok && strings.TrimSpace(raw) != "" {
+		var keys []string
+		if err := json.Unmarshal([]byte(raw), &keys); err != nil {
+			return nil, fmt.Errorf("解析已保存的 Key 失败：%w", err)
+		}
+		return normalizeKeys(keys), nil
+	}
+	legacy, ok, err := s.secrets.Get(legacySecretAccount)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		return normalizeKeys([]string{legacy}), nil
+	}
+	return nil, nil
+}
+
+func (s secretKeyStore) Save(keys []string) error {
+	data, err := json.Marshal(normalizeKeys(keys))
+	if err != nil {
+		return err
+	}
+	if err := s.secrets.Set(secretAccount, string(data)); err != nil {
+		return err
+	}
+	_ = s.secrets.Delete(legacySecretAccount)
+	return nil
+}
+
+func normalizeKeys(keys []string) []string {
+	return proxy.KeysFromAccounts(proxy.AccountsFromKeys(keys))
+}
 
 type Controller struct {
 	app      *core.Scope
@@ -85,6 +122,7 @@ type Controller struct {
 	logf     func(format string, args ...any)
 	endpoint string
 
+	accounts      *core.Signal[[]proxy.Account]
 	phase         *core.Signal[ProxyPhase]
 	view          *core.Signal[PanelView]
 	validation    *core.Signal[Validation]
@@ -129,6 +167,7 @@ func NewController(app *core.Scope, cfg controllerConfig) *Controller {
 		baseCancel:    baseCancel,
 		logf:          cfg.Logf,
 		endpoint:      "http://" + cfg.ListenAddr,
+		accounts:      core.NewSignalFunc(app, []proxy.Account(nil), nil),
 		phase:         core.NewSignal(app, PhaseLoading),
 		view:          core.NewSignal(app, ViewHome),
 		validation:    core.NewSignal(app, Validation{}),
@@ -146,6 +185,7 @@ func NewController(app *core.Scope, cfg controllerConfig) *Controller {
 	server, err := proxy.New(proxy.Config{
 		ListenAddr:      cfg.ListenAddr,
 		UpstreamBaseURL: cfg.UpstreamBaseURL,
+		Bindings:        cfg.Bindings,
 		Logf:            c.logf,
 		OnError: func(err error) {
 			c.post(func() {
@@ -200,7 +240,7 @@ func (c *Controller) shutdown() {
 }
 
 func (c *Controller) loadKey() {
-	key, ok, err := c.cfg.Store.Load()
+	keys, err := c.cfg.Store.Load()
 	c.post(func() {
 		if err != nil {
 			c.logf("keychain load: %v", err)
@@ -208,16 +248,47 @@ func (c *Controller) loadKey() {
 			c.notice.Set("读取钥匙串失败：" + err.Error())
 			return
 		}
-		if !ok || strings.TrimSpace(key) == "" {
+		accounts := proxy.AccountsFromKeys(keys)
+		c.setAccounts(accounts)
+		if len(accounts) == 0 {
 			c.phase.Set(PhaseNoKey)
 			return
-		}
-		if c.proxy != nil {
-			c.proxy.SetAPIKey(key)
 		}
 		c.phase.Set(PhaseStopped)
 		c.beginStart()
 	})
+}
+
+func (c *Controller) setAccounts(accounts []proxy.Account) {
+	copyList := append([]proxy.Account(nil), accounts...)
+	c.accounts.Set(copyList)
+	if c.proxy != nil {
+		c.proxy.SetAccounts(copyList)
+	}
+}
+
+func (c *Controller) removeAccount(accountID string) {
+	current := c.accounts.Get()
+	if len(current) <= 1 {
+		return
+	}
+	next := make([]proxy.Account, 0, len(current)-1)
+	for _, account := range current {
+		if account.ID != accountID {
+			next = append(next, account)
+		}
+	}
+	if len(next) == len(current) {
+		return
+	}
+	if err := c.cfg.Store.Save(proxy.KeysFromAccounts(next)); err != nil {
+		c.notice.Set("保存钥匙串失败：" + err.Error())
+		return
+	}
+	c.keyGen.Add(1)
+	c.validation.Set(Validation{})
+	c.notice.Set("")
+	c.setAccounts(next)
 }
 
 func (c *Controller) toggleProxy() {
@@ -322,6 +393,14 @@ func (c *Controller) submitKey() {
 		c.validation.Set(Validation{Phase: ValidationFailed, Message: "请先粘贴 OpenCode Go 密钥"})
 		return
 	}
+	existing := append([]proxy.Account(nil), c.accounts.Get()...)
+	newAccount := proxy.NewAccount(draft)
+	for _, account := range existing {
+		if account.ID == newAccount.ID {
+			c.validation.Set(Validation{Phase: ValidationFailed, Message: "这个密钥已经添加过了"})
+			return
+		}
+	}
 	c.validation.Set(Validation{Phase: ValidationChecking, Message: "正在验证密钥…"})
 	gen := c.keyGen.Load()
 	go func() {
@@ -339,7 +418,8 @@ func (c *Controller) submitKey() {
 			})
 			return
 		}
-		if err := c.cfg.Store.Save(draft); err != nil {
+		nextAccounts := append(existing, newAccount)
+		if err := c.cfg.Store.Save(proxy.KeysFromAccounts(nextAccounts)); err != nil {
 			c.post(func() {
 				if c.keyGen.Load() == gen {
 					c.validation.Set(Validation{Phase: ValidationFailed, Message: "保存到钥匙串失败：" + err.Error()})
@@ -350,9 +430,6 @@ func (c *Controller) submitKey() {
 		if c.baseCtx.Err() != nil || c.keyGen.Load() != gen {
 			return
 		}
-		if c.proxy != nil {
-			c.proxy.SetAPIKey(draft)
-		}
 		message := "已验证"
 		if info.Models > 0 {
 			message = fmt.Sprintf("已验证 · %d 个模型可用", info.Models)
@@ -361,13 +438,17 @@ func (c *Controller) submitKey() {
 			if c.keyGen.Load() != gen {
 				return
 			}
+			c.setAccounts(nextAccounts)
 			c.validation.Set(Validation{Phase: ValidationOK, Message: message})
-			c.view.Set(ViewHome)
 			c.keyDraft.Set("")
 			c.keyVisible.Set(false)
+			c.keyFocused.Set(false)
 			c.notice.Set("")
-			switch c.phase.Get() {
-			case PhaseNoKey, PhaseLoading, PhaseStopped:
+			if len(existing) == 0 {
+				c.view.Set(ViewHome)
+			}
+			phase := c.phase.Get()
+			if phase == PhaseNoKey || phase == PhaseLoading || (len(existing) == 0 && phase == PhaseStopped) {
 				c.phase.Set(PhaseStopped)
 				c.beginStart()
 			}
@@ -454,6 +535,17 @@ func formatUptime(d time.Duration) string {
 		return fmt.Sprintf("%d 天 %02d 时", days, hours)
 	}
 	return fmt.Sprintf("%02d:%02d:%02d", hours, minutes, seconds)
+}
+
+func maskKey(key string) string {
+	key = strings.TrimSpace(key)
+	if len(key) <= 4 {
+		return "••••"
+	}
+	if len(key) <= 8 {
+		return key[:2] + "…" + key[len(key)-2:]
+	}
+	return key[:6] + "…" + key[len(key)-4:]
 }
 
 func keyErrorText(err error) string {

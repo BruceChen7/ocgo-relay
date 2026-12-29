@@ -18,35 +18,33 @@ func TestMain(m *testing.M) { nsgotest.Main(m) }
 
 type fakeStore struct {
 	mu      sync.Mutex
-	key     string
-	has     bool
+	keys    []string
 	saves   int
 	loadErr error
 	saveErr error
 }
 
-func (f *fakeStore) Load() (string, bool, error) {
+func (f *fakeStore) Load() ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.key, f.has, f.loadErr
+	return append([]string(nil), f.keys...), f.loadErr
 }
 
-func (f *fakeStore) Save(value string) error {
+func (f *fakeStore) Save(keys []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.saveErr != nil {
 		return f.saveErr
 	}
-	f.key = value
-	f.has = true
+	f.keys = append([]string(nil), keys...)
 	f.saves++
 	return nil
 }
 
-func (f *fakeStore) saved() (string, int) {
+func (f *fakeStore) saved() ([]string, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.key, f.saves
+	return append([]string(nil), f.keys...), f.saves
 }
 
 type fakeValidator struct {
@@ -120,9 +118,9 @@ func TestAddKeyStartsAndControlsProxy(t *testing.T) {
 	app.WaitUntil(3*time.Second, func() bool {
 		return app.Exists("id:proxy-status") && app.Find("id:proxy-status").Text == "代理运行中"
 	})
-	key, saves := store.saved()
-	if key != "oc_sk_test_key" || saves != 1 {
-		t.Fatalf("saved key = %q saves=%d", key, saves)
+	keys, saves := store.saved()
+	if len(keys) != 1 || keys[0] != "oc_sk_test_key" || saves != 1 {
+		t.Fatalf("saved keys = %v saves=%d", keys, saves)
 	}
 	if validator.count() != 1 || validator.last != "oc_sk_test_key" {
 		t.Fatalf("validator calls=%d last=%q", validator.count(), validator.last)
@@ -153,7 +151,7 @@ func TestAddKeyStartsAndControlsProxy(t *testing.T) {
 }
 
 func TestSavedKeyAutoStartsProxy(t *testing.T) {
-	store := &fakeStore{key: "oc_sk_existing", has: true}
+	store := &fakeStore{keys: []string{"oc_sk_existing"}}
 	validator := &fakeValidator{}
 	var ctl *Controller
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
@@ -233,7 +231,7 @@ func TestTrayOpensPanelAndKeyMenu(t *testing.T) {
 }
 
 func TestLoginMenuRowDoesNotPanic(t *testing.T) {
-	store := &fakeStore{key: "oc_sk_existing", has: true}
+	store := &fakeStore{keys: []string{"oc_sk_existing"}}
 	validator := &fakeValidator{}
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		ctl := NewController(cx, testControllerConfig(store, validator.Validate))
@@ -279,6 +277,53 @@ func TestStoreLoadErrorShown(t *testing.T) {
 	app.WaitFor("id:notice", 2*time.Second)
 	if got := app.Find("id:notice-text").Text; got == "" {
 		t.Fatal("notice should mention keychain read failure")
+	}
+}
+
+func TestAddSecondKeyAndRemove(t *testing.T) {
+	store := &fakeStore{keys: []string{"oc_sk_first_key"}}
+	validator := &fakeValidator{info: proxy.KeyInfo{Models: 34}}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ctl := NewController(cx, testControllerConfig(store, validator.Validate))
+		ctl.Start()
+		return ctl.panelView(cx)
+	}, nsgotest.Size(420, 900))
+
+	app.WaitUntil(3*time.Second, func() bool {
+		return app.Exists("id:proxy-status") && app.Find("id:proxy-status").Text == "代理运行中"
+	})
+	app.Press("id:menu-key")
+	app.WaitFor("id:key-input", 2*time.Second)
+	app.Type("id:key-input", "oc_sk_second_key")
+	app.Press("id:key-save")
+	app.WaitUntil(3*time.Second, func() bool {
+		keys, _ := store.saved()
+		return len(keys) == 2
+	})
+	if !app.Exists("id:key-input") {
+		t.Fatal("adding another key should stay in the key manager")
+	}
+	firstID := proxy.AccountID("oc_sk_first_key")
+	secondID := proxy.AccountID("oc_sk_second_key")
+	if !app.Exists("id:account-key-"+firstID) || !app.Exists("id:account-key-"+secondID) {
+		t.Fatal("both account rows should be visible")
+	}
+	app.Press("id:account-remove-" + secondID)
+	app.WaitUntil(3*time.Second, func() bool {
+		keys, _ := store.saved()
+		return len(keys) == 1
+	})
+	if app.Exists("id:account-remove-" + firstID) {
+		t.Fatal("last remaining key should not offer removal")
+	}
+}
+
+func TestMaskKey(t *testing.T) {
+	if got := maskKey("oc_sk_1234567890abcd"); got != "oc_sk_…abcd" {
+		t.Errorf("maskKey = %q", got)
+	}
+	if got := maskKey("short"); got != "sh…rt" {
+		t.Errorf("short maskKey = %q", got)
 	}
 }
 

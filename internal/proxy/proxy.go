@@ -27,19 +27,22 @@ type Config struct {
 	Transport       http.RoundTripper
 	Logf            func(format string, args ...any)
 	OnError         func(error)
+	Bindings        BindingStore
 }
 
 type Server struct {
 	cfg      Config
 	upstream *url.URL
 	reverse  *httputil.ReverseProxy
+	router   *Router
 
 	opMu sync.Mutex
 	mu   sync.Mutex
-	key  string
 	srv  *http.Server
 	ln   net.Listener
 }
+
+type accountContextKey struct{}
 
 func New(cfg Config) (*Server, error) {
 	if cfg.ListenAddr == "" {
@@ -53,6 +56,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("invalid upstream base URL %q", cfg.UpstreamBaseURL)
 	}
 	s := &Server{cfg: cfg, upstream: upstream}
+	s.router = NewRouter(cfg.Bindings, cfg.Logf)
 	transport := cfg.Transport
 	if transport == nil {
 		transport = http.DefaultTransport
@@ -70,15 +74,19 @@ func New(cfg Config) (*Server, error) {
 }
 
 func (s *Server) SetAPIKey(key string) {
-	s.mu.Lock()
-	s.key = strings.TrimSpace(key)
-	s.mu.Unlock()
+	if strings.TrimSpace(key) == "" {
+		s.router.SetAccounts(nil)
+		return
+	}
+	s.router.SetAccounts([]Account{NewAccount(key)})
 }
 
-func (s *Server) apiKey() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.key
+func (s *Server) SetAccounts(accounts []Account) {
+	s.router.SetAccounts(accounts)
+}
+
+func (s *Server) Bindings() map[string]string {
+	return s.router.Bindings()
 }
 
 func (s *Server) Start() error {
@@ -181,21 +189,26 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "未知路径")
 		return
 	}
-	if s.apiKey() == "" {
+	stickyKey := ""
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		stickyKey = prepareSessionRoute(r)
+	} else {
+		stickyKey = strings.TrimSpace(r.Header.Get("x-ocgo-session"))
+	}
+	account, ok := s.router.Resolve(stickyKey)
+	if !ok {
 		writeJSONError(w, http.StatusServiceUnavailable, "尚未配置 OpenCode Go 密钥")
 		return
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		ensureSessionHeader(r)
-	}
+	ctx := context.WithValue(r.Context(), accountContextKey{}, account)
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w}
-	s.reverse.ServeHTTP(rec, r)
+	s.reverse.ServeHTTP(rec, r.WithContext(ctx))
 	status := rec.status
 	if status == 0 {
 		status = http.StatusOK
 	}
-	s.logf("%s %s -> %d (%s)", r.Method, r.URL.Path, status, time.Since(start).Round(time.Millisecond))
+	s.logf("%s %s -> %d (%s) [%s]", r.Method, r.URL.Path, status, time.Since(start).Round(time.Millisecond), account.ID)
 }
 
 func (s *Server) rewrite(pr *httputil.ProxyRequest) {
@@ -207,10 +220,15 @@ func (s *Server) rewrite(pr *httputil.ProxyRequest) {
 	target.Path = joinURLPath(s.upstream.Path, mapped)
 	target.RawPath = ""
 	target.RawQuery = pr.In.URL.RawQuery
+	account, ok := pr.In.Context().Value(accountContextKey{}).(Account)
+	if !ok || account.APIKey == "" {
+		panic(http.ErrAbortHandler)
+	}
 	pr.Out.URL = &target
 	pr.Out.Host = s.upstream.Host
-	pr.Out.Header.Set("Authorization", "Bearer "+s.apiKey())
+	pr.Out.Header.Set("Authorization", "Bearer "+account.APIKey)
 	pr.Out.Header.Del("x-api-key")
+	pr.Out.Header.Del("x-ocgo-session")
 	pr.Out.Header.Set("User-Agent", DefaultUserAgent)
 }
 
