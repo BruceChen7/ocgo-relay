@@ -69,38 +69,57 @@ type controllerConfig struct {
 }
 
 type keyStore interface {
-	Load() ([]string, error)
-	Save(keys []string) error
+	Load() (keyState, error)
+	Save(state keyState) error
 }
 
 type secretKeyStore struct {
 	secrets core.Secrets
 }
 
-func (s secretKeyStore) Load() ([]string, error) {
+func parseKeyState(raw string) (keyState, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return keyState{}, nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var keys []string
+		if err := json.Unmarshal([]byte(trimmed), &keys); err != nil {
+			return keyState{}, fmt.Errorf("解析已保存的 Key 失败：%w", err)
+		}
+		return keyState{Keys: normalizeKeys(keys)}, nil
+	}
+	var state keyState
+	if err := json.Unmarshal([]byte(trimmed), &state); err != nil {
+		return keyState{}, fmt.Errorf("解析已保存的 Key 失败：%w", err)
+	}
+	return keyState{Keys: normalizeKeys(state.Keys), Selected: append([]string(nil), state.Selected...)}, nil
+}
+
+func (s secretKeyStore) Load() (keyState, error) {
 	raw, ok, err := s.secrets.Get(secretAccount)
 	if err != nil {
-		return nil, err
+		return keyState{}, err
 	}
 	if ok && strings.TrimSpace(raw) != "" {
-		var keys []string
-		if err := json.Unmarshal([]byte(raw), &keys); err != nil {
-			return nil, fmt.Errorf("解析已保存的 Key 失败：%w", err)
-		}
-		return normalizeKeys(keys), nil
+		return parseKeyState(raw)
 	}
 	legacy, ok, err := s.secrets.Get(legacySecretAccount)
 	if err != nil {
-		return nil, err
+		return keyState{}, err
 	}
 	if ok {
-		return normalizeKeys([]string{legacy}), nil
+		return keyState{Keys: normalizeKeys([]string{legacy})}, nil
 	}
-	return nil, nil
+	return keyState{}, nil
 }
 
-func (s secretKeyStore) Save(keys []string) error {
-	data, err := json.Marshal(normalizeKeys(keys))
+func (s secretKeyStore) Save(state keyState) error {
+	state = keyState{
+		Keys:     normalizeKeys(state.Keys),
+		Selected: append([]string(nil), state.Selected...),
+	}
+	data, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
@@ -122,7 +141,7 @@ type Controller struct {
 	logf     func(format string, args ...any)
 	endpoint string
 
-	accounts      *core.Signal[[]proxy.Account]
+	keys          *core.Signal[keySet]
 	phase         *core.Signal[ProxyPhase]
 	view          *core.Signal[PanelView]
 	validation    *core.Signal[Validation]
@@ -165,10 +184,10 @@ func NewController(app *core.Scope, cfg controllerConfig) *Controller {
 		baseCancel:    baseCancel,
 		logf:          cfg.Logf,
 		endpoint:      "http://" + cfg.ListenAddr,
-		accounts:      core.NewSignalFunc(app, []proxy.Account(nil), nil),
+		keys:          core.NewSignalFunc(app, keySet{selected: map[string]bool{}}, nil),
 		phase:         core.NewSignal(app, PhaseLoading),
 		view:          core.NewSignal(app, ViewHome),
-		validation:    core.NewSignal(app, Validation{}),
+		validation:    core.NewSignal(app, Validation{Phase: ValidationIdle}),
 		keyDraft:      core.NewSignal(app, ""),
 		keyVisible:    core.NewSignal(app, false),
 		keyFocused:    core.NewSignal(app, false),
@@ -232,7 +251,7 @@ func (c *Controller) shutdown() {
 }
 
 func (c *Controller) loadKey() {
-	keys, err := c.cfg.Store.Load()
+	state, err := c.cfg.Store.Load()
 	c.post(func() {
 		if err != nil {
 			c.logf("keychain load: %v", err)
@@ -240,8 +259,8 @@ func (c *Controller) loadKey() {
 			c.notice.Set("读取钥匙串失败：" + err.Error())
 			return
 		}
-		accounts := proxy.AccountsFromKeys(keys)
-		c.setAccounts(accounts)
+		accounts := proxy.AccountsFromKeys(state.Keys)
+		c.applyKeyState(accounts, loadSelection(accounts, state.Selected))
 		if len(accounts) == 0 {
 			c.phase.Set(PhaseNoKey)
 			return
@@ -251,16 +270,56 @@ func (c *Controller) loadKey() {
 	})
 }
 
-func (c *Controller) setAccounts(accounts []proxy.Account) {
-	copyList := append([]proxy.Account(nil), accounts...)
-	c.accounts.Set(copyList)
+func (c *Controller) keySnapshot() keySet {
+	state := c.keys.Get()
+	return keySet{accounts: state.accounts, selected: state.selected}
+}
+
+func (c *Controller) applyKeyState(accounts []proxy.Account, selected map[string]bool) {
+	next := keySet{
+		accounts: append([]proxy.Account(nil), accounts...),
+		selected: normalizeSelection(accounts, selected),
+	}
+	c.keys.Set(next)
 	if c.proxy != nil {
-		c.proxy.SetAccounts(copyList)
+		c.proxy.SetAccounts(selectedAccounts(next.accounts, next.selected))
 	}
 }
 
+func (c *Controller) saveKeyState(accounts []proxy.Account, selected map[string]bool) bool {
+	if err := c.cfg.Store.Save(keyStateFor(accounts, selected)); err != nil {
+		c.notice.Set("保存钥匙串失败：" + err.Error())
+		return false
+	}
+	return true
+}
+
+func (c *Controller) toggleAccount(accountID string) {
+	if c.validation.Get().Phase == ValidationChecking {
+		return
+	}
+	state := c.keySnapshot()
+	if !hasAccount(state.accounts, accountID) {
+		return
+	}
+	selected := cloneSelection(state.selected)
+	if selected[accountID] {
+		if selectedCount(state.accounts, selected) <= 1 {
+			return
+		}
+		delete(selected, accountID)
+	} else {
+		selected[accountID] = true
+	}
+	if !c.saveKeyState(state.accounts, selected) {
+		return
+	}
+	c.notice.Set("")
+	c.applyKeyState(state.accounts, selected)
+}
+
 func (c *Controller) removeAccount(accountID string) {
-	current := c.accounts.Get()
+	current := c.keySnapshot().accounts
 	if len(current) <= 1 {
 		return
 	}
@@ -273,14 +332,16 @@ func (c *Controller) removeAccount(accountID string) {
 	if len(next) == len(current) {
 		return
 	}
-	if err := c.cfg.Store.Save(proxy.KeysFromAccounts(next)); err != nil {
-		c.notice.Set("保存钥匙串失败：" + err.Error())
+	selected := cloneSelection(c.keySnapshot().selected)
+	delete(selected, accountID)
+	selected = normalizeSelection(next, selected)
+	if !c.saveKeyState(next, selected) {
 		return
 	}
 	c.keyGen.Add(1)
-	c.validation.Set(Validation{})
+	c.validation.Set(Validation{Phase: ValidationIdle})
 	c.notice.Set("")
-	c.setAccounts(next)
+	c.applyKeyState(next, selected)
 }
 
 func (c *Controller) toggleProxy() {
@@ -357,7 +418,7 @@ func (c *Controller) openKeyForm() {
 	c.keyDraft.Set("")
 	c.keyVisible.Set(false)
 	c.keyFocused.Set(false)
-	c.validation.Set(Validation{})
+	c.validation.Set(Validation{Phase: ValidationIdle})
 	c.notice.Set("")
 	c.view.Set(ViewKeyForm)
 }
@@ -365,14 +426,14 @@ func (c *Controller) openKeyForm() {
 func (c *Controller) closeKeyForm() {
 	c.keyGen.Add(1)
 	c.view.Set(ViewHome)
-	c.validation.Set(Validation{})
+	c.validation.Set(Validation{Phase: ValidationIdle})
 	c.keyVisible.Set(false)
 }
 
 func (c *Controller) onKeyDraftChange(value string) {
 	c.keyDraft.Set(value)
 	if c.validation.Get().Phase != ValidationChecking {
-		c.validation.Set(Validation{})
+		c.validation.Set(Validation{Phase: ValidationIdle})
 	}
 }
 
@@ -389,7 +450,9 @@ func (c *Controller) submitKey() {
 		c.validation.Set(Validation{Phase: ValidationFailed, Message: "请先粘贴 OpenCode Go 密钥"})
 		return
 	}
-	existing := append([]proxy.Account(nil), c.accounts.Get()...)
+	state := c.keySnapshot()
+	existing := append([]proxy.Account(nil), state.accounts...)
+	existingSelected := cloneSelection(state.selected)
 	newAccount := proxy.NewAccount(draft)
 	for _, account := range existing {
 		if account.ID == newAccount.ID {
@@ -416,7 +479,9 @@ func (c *Controller) submitKey() {
 			return
 		}
 		nextAccounts := append(existing, newAccount)
-		if err := c.cfg.Store.Save(proxy.KeysFromAccounts(nextAccounts)); err != nil {
+		nextSelected := cloneSelection(existingSelected)
+		nextSelected[newAccount.ID] = true
+		if err := c.cfg.Store.Save(keyStateFor(nextAccounts, nextSelected)); err != nil {
 			c.logf("key save failed: %v", err)
 			c.post(func() {
 				if c.keyGen.Load() == gen {
@@ -437,7 +502,7 @@ func (c *Controller) submitKey() {
 			if c.keyGen.Load() != gen {
 				return
 			}
-			c.setAccounts(nextAccounts)
+			c.applyKeyState(nextAccounts, nextSelected)
 			c.validation.Set(Validation{Phase: ValidationOK, Message: message})
 			c.keyDraft.Set("")
 			c.keyVisible.Set(false)
