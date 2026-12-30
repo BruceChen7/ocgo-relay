@@ -82,6 +82,7 @@ export ANTHROPIC_AUTH_TOKEN=local
 - 新会话按 round robin 轮流分配到当前选中的密钥（按账号 ID 排序）；未选中的密钥不参与路由。
 - 已绑定的会话始终使用同一个 Key；即使遇到限流或错误也不会自动切换到其它 Key。
 - 如果绑定的 Key 被移除或取消选中，该会话下次请求时才会重新分配。
+- 长期不活跃的会话绑定会自动清理，再次出现时会重新分配 Key。
 - pi-clients 使用 pi-kit subagent 扩展时，子代理请求会携带根会话的 `x-ocgo-session`，因此和主会话固定到同一个 Key。
 - 客户端自带的 `x-opencode-session` 会原样转发给 OpenCode Go；缺少时会补齐稳定的会话 ID，供上游做路由与提示词缓存。
 

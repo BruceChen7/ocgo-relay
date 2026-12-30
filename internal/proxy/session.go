@@ -13,85 +13,297 @@ import (
 
 const maxSessionProbeBytes = 4 << 20
 
-type sessionProbe struct {
-	SessionID      string `json:"session_id"`
-	ConversationID string `json:"conversation_id"`
-	PromptCacheKey string `json:"prompt_cache_key"`
-	Metadata       struct {
-		SessionID      string `json:"session_id"`
-		ConversationID string `json:"conversation_id"`
-	} `json:"metadata"`
-	Messages []chatMessage   `json:"messages"`
-	Input    json.RawMessage `json:"input"`
+type sessionIDs struct {
+	SessionID      string      `json:"session_id"`
+	ConversationID string      `json:"conversation_id"`
+	PromptCacheKey string      `json:"prompt_cache_key"`
+	Metadata       sessionMeta `json:"metadata"`
 }
 
-type chatMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+type sessionMeta struct {
+	SessionID      string `json:"session_id"`
+	ConversationID string `json:"conversation_id"`
 }
 
 // SessionIDFor derives a stable OpenCode Go session identifier for a request body.
 func SessionIDFor(body []byte) string {
-	var probe sessionProbe
-	if len(body) > 0 && json.Unmarshal(body, &probe) == nil {
-		for _, seed := range []string{
-			probe.Metadata.SessionID,
-			probe.SessionID,
-			probe.Metadata.ConversationID,
-			probe.ConversationID,
-			probe.PromptCacheKey,
-		} {
-			if s := strings.TrimSpace(seed); s != "" {
-				return stableSession("id:" + s)
-			}
+	if len(body) == 0 || !json.Valid(body) {
+		return randomSession()
+	}
+	ids, messagesText, inputText := probeSessionBody(body)
+	for _, seed := range []string{
+		ids.Metadata.SessionID,
+		ids.SessionID,
+		ids.Metadata.ConversationID,
+		ids.ConversationID,
+		ids.PromptCacheKey,
+	} {
+		if s := strings.TrimSpace(seed); s != "" {
+			return stableSession("id:" + s)
 		}
-		if text := firstUserText(&probe); text != "" {
-			return stableSession("msg:" + text)
-		}
+	}
+	if messagesText != "" {
+		return stableSession("msg:" + messagesText)
+	}
+	if inputText != "" {
+		return stableSession("msg:" + inputText)
 	}
 	return randomSession()
 }
 
-func firstUserText(probe *sessionProbe) string {
-	for _, message := range probe.Messages {
-		if strings.EqualFold(message.Role, "user") {
-			if text := contentText(message.Content); text != "" {
+func hasExplicitID(ids sessionIDs) bool {
+	for _, seed := range []string{
+		ids.Metadata.SessionID,
+		ids.SessionID,
+		ids.Metadata.ConversationID,
+		ids.ConversationID,
+		ids.PromptCacheKey,
+	} {
+		if strings.TrimSpace(seed) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func probeSessionBody(data []byte) (sessionIDs, string, string) {
+	var ids sessionIDs
+	messagesText := ""
+	inputText := ""
+	i := skipJSONSpace(data, 0)
+	if i >= len(data) || data[i] != '{' {
+		return ids, "", ""
+	}
+	i++
+	for {
+		i = skipJSONSpace(data, i)
+		if i >= len(data) || data[i] == '}' {
+			return ids, messagesText, inputText
+		}
+		if data[i] == ',' {
+			i++
+			continue
+		}
+		if data[i] != '"' {
+			return ids, messagesText, inputText
+		}
+		keyEnd := scanJSONString(data, i)
+		key := decodeJSONString(data[i:keyEnd])
+		i = skipJSONSpace(data, keyEnd)
+		if i >= len(data) || data[i] != ':' {
+			return ids, messagesText, inputText
+		}
+		i = skipJSONSpace(data, i+1)
+		valueStart := i
+		switch key {
+		case "session_id":
+			ids.SessionID = readJSONString(data, valueStart)
+			i = scanJSONValue(data, valueStart)
+		case "conversation_id":
+			ids.ConversationID = readJSONString(data, valueStart)
+			i = scanJSONValue(data, valueStart)
+		case "prompt_cache_key":
+			ids.PromptCacheKey = readJSONString(data, valueStart)
+			i = scanJSONValue(data, valueStart)
+		case "metadata":
+			valueEnd := scanJSONValue(data, valueStart)
+			var meta sessionMeta
+			if json.Unmarshal(data[valueStart:valueEnd], &meta) == nil {
+				ids.Metadata = meta
+			}
+			i = valueEnd
+		case "messages":
+			valueEnd := scanJSONValue(data, valueStart)
+			if messagesText == "" && !hasExplicitID(ids) {
+				messagesText = firstUserFromMessages(data[valueStart:valueEnd])
+			}
+			i = valueEnd
+		case "input":
+			valueEnd := scanJSONValue(data, valueStart)
+			if inputText == "" && messagesText == "" && !hasExplicitID(ids) {
+				inputText = firstUserFromInput(data[valueStart:valueEnd])
+			}
+			i = valueEnd
+		default:
+			i = scanJSONValue(data, valueStart)
+		}
+	}
+}
+
+func firstUserFromMessages(data []byte) string {
+	i := skipJSONSpace(data, 0)
+	if i >= len(data) || data[i] != '[' {
+		return ""
+	}
+	i++
+	for {
+		i = skipJSONSpace(data, i)
+		if i >= len(data) || data[i] == ']' {
+			return ""
+		}
+		if data[i] == ',' {
+			i++
+			continue
+		}
+		if data[i] != '{' {
+			i = scanJSONValue(data, i)
+			continue
+		}
+		role, contentStart, contentEnd, next := scanMessageObject(data, i)
+		i = next
+		if contentStart >= 0 && strings.EqualFold(role, "user") {
+			if text := contentTextSlice(data[contentStart:contentEnd]); text != "" {
 				return text
 			}
 		}
 	}
-	if len(probe.Input) == 0 {
-		return ""
-	}
-	var plain string
-	if json.Unmarshal(probe.Input, &plain) == nil {
-		return strings.TrimSpace(plain)
-	}
-	var items []chatMessage
-	if json.Unmarshal(probe.Input, &items) == nil {
-		for _, item := range items {
-			if item.Role == "" || strings.EqualFold(item.Role, "user") {
-				if text := contentText(item.Content); text != "" {
-					return text
-				}
-			}
-		}
-	}
-	return contentText(probe.Input)
 }
 
-func contentText(raw json.RawMessage) string {
-	if len(raw) == 0 {
+func scanMessageObject(data []byte, i int) (role string, contentStart, contentEnd, next int) {
+	contentStart, contentEnd = -1, -1
+	i++
+	for {
+		i = skipJSONSpace(data, i)
+		if i >= len(data) || data[i] == '}' {
+			return role, contentStart, contentEnd, i + 1
+		}
+		if data[i] == ',' {
+			i++
+			continue
+		}
+		if data[i] != '"' {
+			i = scanJSONValue(data, i)
+			continue
+		}
+		keyEnd := scanJSONString(data, i)
+		key := decodeJSONString(data[i:keyEnd])
+		i = skipJSONSpace(data, keyEnd)
+		if i >= len(data) || data[i] != ':' {
+			return role, contentStart, contentEnd, i
+		}
+		i = skipJSONSpace(data, i+1)
+		valueStart := i
+		switch key {
+		case "role":
+			role = readJSONString(data, valueStart)
+			i = scanJSONValue(data, valueStart)
+		case "content":
+			valueEnd := scanJSONValue(data, valueStart)
+			if role == "" || strings.EqualFold(role, "user") {
+				contentStart, contentEnd = valueStart, valueEnd
+			}
+			i = valueEnd
+		default:
+			i = scanJSONValue(data, valueStart)
+		}
+	}
+}
+
+func firstUserFromInput(data []byte) string {
+	i := skipJSONSpace(data, 0)
+	if i >= len(data) {
 		return ""
 	}
-	var plain string
-	if json.Unmarshal(raw, &plain) == nil {
-		return strings.TrimSpace(plain)
+	if data[i] == '"' {
+		return strings.TrimSpace(readJSONString(data, i))
 	}
-	var parts []struct {
-		Text string `json:"text"`
+	if data[i] != '[' {
+		return ""
 	}
-	if json.Unmarshal(raw, &parts) == nil {
+	i++
+	firstMessage := ""
+	var parts strings.Builder
+	for {
+		i = skipJSONSpace(data, i)
+		if i >= len(data) || data[i] == ']' {
+			break
+		}
+		if data[i] == ',' {
+			i++
+			continue
+		}
+		if data[i] != '{' {
+			i = scanJSONValue(data, i)
+			continue
+		}
+		role, contentStart, contentEnd, text, next := scanInputObject(data, i)
+		i = next
+		if firstMessage == "" && contentStart >= 0 && (role == "" || strings.EqualFold(role, "user")) {
+			if content := contentTextSlice(data[contentStart:contentEnd]); content != "" {
+				firstMessage = content
+			}
+		}
+		if text != "" {
+			if parts.Len() > 0 {
+				parts.WriteByte('\n')
+			}
+			parts.WriteString(text)
+		}
+	}
+	if firstMessage != "" {
+		return firstMessage
+	}
+	return strings.TrimSpace(parts.String())
+}
+
+func scanInputObject(data []byte, i int) (role string, contentStart, contentEnd int, text string, next int) {
+	contentStart, contentEnd = -1, -1
+	i++
+	for {
+		i = skipJSONSpace(data, i)
+		if i >= len(data) || data[i] == '}' {
+			return role, contentStart, contentEnd, text, i + 1
+		}
+		if data[i] == ',' {
+			i++
+			continue
+		}
+		if data[i] != '"' {
+			i = scanJSONValue(data, i)
+			continue
+		}
+		keyEnd := scanJSONString(data, i)
+		key := decodeJSONString(data[i:keyEnd])
+		i = skipJSONSpace(data, keyEnd)
+		if i >= len(data) || data[i] != ':' {
+			return role, contentStart, contentEnd, text, i
+		}
+		i = skipJSONSpace(data, i+1)
+		valueStart := i
+		switch key {
+		case "role":
+			role = readJSONString(data, valueStart)
+			i = scanJSONValue(data, valueStart)
+		case "content":
+			valueEnd := scanJSONValue(data, valueStart)
+			if role == "" || strings.EqualFold(role, "user") {
+				contentStart, contentEnd = valueStart, valueEnd
+			}
+			i = valueEnd
+		case "text":
+			text = readJSONString(data, valueStart)
+			i = scanJSONValue(data, valueStart)
+		default:
+			i = scanJSONValue(data, valueStart)
+		}
+	}
+}
+
+func contentTextSlice(raw []byte) string {
+	i := skipJSONSpace(raw, 0)
+	if i >= len(raw) {
+		return ""
+	}
+	if raw[i] == '"' {
+		return strings.TrimSpace(readJSONString(raw, i))
+	}
+	if raw[i] == '[' {
+		var parts []struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(raw[i:], &parts); err != nil {
+			return ""
+		}
 		var b strings.Builder
 		for _, part := range parts {
 			if part.Text == "" {
@@ -105,6 +317,88 @@ func contentText(raw json.RawMessage) string {
 		return strings.TrimSpace(b.String())
 	}
 	return ""
+}
+
+func skipJSONSpace(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONString(data []byte, i int) int {
+	i++
+	for i < len(data) {
+		switch data[i] {
+		case '\\':
+			i += 2
+		case '"':
+			return i + 1
+		default:
+			i++
+		}
+	}
+	return i
+}
+
+func scanJSONValue(data []byte, i int) int {
+	i = skipJSONSpace(data, i)
+	if i >= len(data) {
+		return i
+	}
+	switch data[i] {
+	case '"':
+		return scanJSONString(data, i)
+	case '{', '[':
+		depth := 0
+		for i < len(data) {
+			switch data[i] {
+			case '"':
+				i = scanJSONString(data, i)
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+			i++
+		}
+		return i
+	default:
+		for i < len(data) {
+			switch data[i] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return i
+			}
+			i++
+		}
+		return i
+	}
+}
+
+func readJSONString(data []byte, i int) string {
+	i = skipJSONSpace(data, i)
+	if i >= len(data) || data[i] != '"' {
+		return ""
+	}
+	end := scanJSONString(data, i)
+	return decodeJSONString(data[i:end])
+}
+
+func decodeJSONString(raw []byte) string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return ""
+	}
+	return s
 }
 
 func stableSession(seed string) string {
