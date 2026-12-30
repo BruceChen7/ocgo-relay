@@ -149,6 +149,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	ln := s.ln
 	s.mu.Unlock()
 	if srv == nil {
+		s.router.Flush()
 		return nil
 	}
 	if ctx == nil {
@@ -167,6 +168,7 @@ func (s *Server) Stop(ctx context.Context) error {
 		s.ln = nil
 	}
 	s.mu.Unlock()
+	s.router.Flush()
 	return err
 }
 

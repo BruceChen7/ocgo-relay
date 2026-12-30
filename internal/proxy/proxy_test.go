@@ -557,3 +557,37 @@ func TestStopReleasesPort(t *testing.T) {
 	}
 	_ = second.Stop(ctx)
 }
+
+func TestStopFlushesBindings(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	store := &memoryBindings{}
+	gateway, err := New(Config{
+		ListenAddr:      "127.0.0.1:0",
+		UpstreamBaseURL: upstream.URL + "/inference/go",
+		Bindings:        store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway.SetAccounts([]Account{{ID: "acct_a", APIKey: "oc_sk_key_a"}})
+	if err := gateway.Start(); err != nil {
+		t.Fatal(err)
+	}
+	resp := post(t, gateway, "/v1/chat/completions", `{"model":"glm-5.3"}`, map[string]string{"x-opencode-session": "stop-session"})
+	_ = resp.Body.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := gateway.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	persisted, saves := store.counts()
+	if saves != 1 || persisted != 1 {
+		t.Fatalf("Stop should flush bindings: bindings=%d saves=%d", persisted, saves)
+	}
+}
