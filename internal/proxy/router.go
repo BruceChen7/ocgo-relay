@@ -67,7 +67,7 @@ func KeysFromAccounts(accounts []Account) []string {
 
 const (
 	defaultMaxBindings  = 4096
-	defaultBindingTTL   = 7 * 24 * time.Hour
+	defaultBindingTTL   = 12 * time.Hour
 	bindingPersistDelay = 500 * time.Millisecond
 )
 
