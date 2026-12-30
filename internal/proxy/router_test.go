@@ -294,3 +294,13 @@ func TestRouterPersistenceCoalesces(t *testing.T) {
 		t.Fatalf("after second flush: bindings=%d saves=%d, want 51/2", persisted, saves)
 	}
 }
+
+func TestRouterDefaultBindingPolicy(t *testing.T) {
+	router := NewRouter(nil, nil)
+	if router.ttl != 12*time.Hour {
+		t.Fatalf("default binding TTL = %v, want 12h", router.ttl)
+	}
+	if router.maxBindings != 4096 {
+		t.Fatalf("default max bindings = %d, want 4096", router.maxBindings)
+	}
+}
