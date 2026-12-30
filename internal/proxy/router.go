@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 type Account struct {
@@ -63,6 +65,12 @@ func KeysFromAccounts(accounts []Account) []string {
 	return keys
 }
 
+const (
+	defaultMaxBindings  = 4096
+	defaultBindingTTL   = 12 * time.Hour
+	bindingPersistDelay = 500 * time.Millisecond
+)
+
 type BindingStore interface {
 	Load() (map[string]string, error)
 	Save(map[string]string) error
@@ -103,7 +111,7 @@ func (s FileBindingStore) Save(bindings map[string]string) error {
 	if err := os.MkdirAll(filepath.Dir(s.Path), 0o700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(bindings, "", "  ")
+	data, err := json.Marshal(bindings)
 	if err != nil {
 		return err
 	}
@@ -114,17 +122,35 @@ func (s FileBindingStore) Save(bindings map[string]string) error {
 	return os.Rename(tmp, s.Path)
 }
 
+type sessionBinding struct {
+	accountID string
+	lastUsed  atomic.Int64
+}
+
+func newSessionBinding(accountID string, now time.Time) *sessionBinding {
+	b := &sessionBinding{accountID: accountID}
+	b.lastUsed.Store(now.UnixNano())
+	return b
+}
+
 type Router struct {
-	mu       sync.RWMutex
-	saveMu   sync.Mutex
-	accounts []Account
-	byID     map[string]Account
-	bindings map[string]string
-	next     int
-	store    BindingStore
-	logf     func(format string, args ...any)
-	rev      uint64
-	savedRev uint64
+	mu           sync.RWMutex
+	saveMu       sync.Mutex
+	persistMu    sync.Mutex
+	persistTimer *time.Timer
+	persistGen   uint64
+	accounts     []Account
+	byID         map[string]Account
+	bindings     map[string]*sessionBinding
+	next         int
+	store        BindingStore
+	logf         func(format string, args ...any)
+	rev          uint64
+	savedRev     uint64
+	now          func() time.Time
+	ttl          time.Duration
+	maxBindings  int
+	persistDelay time.Duration
 }
 
 func NewRouter(store BindingStore, logf func(format string, args ...any)) *Router {
@@ -132,18 +158,26 @@ func NewRouter(store BindingStore, logf func(format string, args ...any)) *Route
 		logf = func(string, ...any) {}
 	}
 	router := &Router{
-		byID:     map[string]Account{},
-		bindings: map[string]string{},
-		store:    store,
-		logf:     logf,
+		byID:         map[string]Account{},
+		bindings:     map[string]*sessionBinding{},
+		store:        store,
+		logf:         logf,
+		now:          time.Now,
+		ttl:          defaultBindingTTL,
+		maxBindings:  defaultMaxBindings,
+		persistDelay: bindingPersistDelay,
 	}
 	if store != nil {
 		loaded, err := store.Load()
 		if err != nil {
 			logf("bindings load: %v", err)
 		} else {
+			now := router.now()
 			for session, accountID := range loaded {
-				router.bindings[session] = accountID
+				if router.maxBindings > 0 && len(router.bindings) >= router.maxBindings {
+					break
+				}
+				router.bindings[session] = newSessionBinding(accountID, now)
 			}
 		}
 	}
@@ -177,8 +211,8 @@ func (r *Router) SetAccounts(accounts []Account) {
 		r.byID[account.ID] = account
 	}
 	changed := false
-	for session, accountID := range r.bindings {
-		if _, ok := r.byID[accountID]; !ok {
+	for session, binding := range r.bindings {
+		if _, ok := r.byID[binding.accountID]; !ok {
 			delete(r.bindings, session)
 			changed = true
 		}
@@ -188,12 +222,17 @@ func (r *Router) SetAccounts(accounts []Account) {
 	}
 	r.mu.Unlock()
 	if changed {
-		r.persist()
+		r.schedulePersist()
 	}
+}
+
+func (r *Router) expired(binding *sessionBinding, nowNano int64) bool {
+	return r.ttl > 0 && nowNano-binding.lastUsed.Load() > int64(r.ttl)
 }
 
 func (r *Router) Resolve(stickyKey string) (Account, bool) {
 	stickyKey = strings.TrimSpace(stickyKey)
+	nowNano := r.now().UnixNano()
 	r.mu.RLock()
 	if len(r.accounts) == 0 {
 		r.mu.RUnlock()
@@ -204,8 +243,9 @@ func (r *Router) Resolve(stickyKey string) (Account, bool) {
 		r.mu.RUnlock()
 		return account, true
 	}
-	if accountID, ok := r.bindings[stickyKey]; ok {
-		if account, ok := r.byID[accountID]; ok {
+	if binding, ok := r.bindings[stickyKey]; ok {
+		if account, ok := r.byID[binding.accountID]; ok && !r.expired(binding, nowNano) {
+			binding.lastUsed.Store(nowNano)
 			r.mu.RUnlock()
 			return account, true
 		}
@@ -217,34 +257,110 @@ func (r *Router) Resolve(stickyKey string) (Account, bool) {
 		r.mu.Unlock()
 		return Account{}, false
 	}
-	if accountID, ok := r.bindings[stickyKey]; ok {
-		if account, ok := r.byID[accountID]; ok {
+	now := r.now()
+	nowNano = now.UnixNano()
+	if binding, ok := r.bindings[stickyKey]; ok {
+		if account, ok := r.byID[binding.accountID]; ok && !r.expired(binding, nowNano) {
+			binding.lastUsed.Store(nowNano)
 			r.mu.Unlock()
 			return account, true
 		}
 		delete(r.bindings, stickyKey)
+		r.rev++
+	}
+	if r.maxBindings > 0 {
+		for len(r.bindings) >= r.maxBindings {
+			if !r.evictOldestLocked() {
+				break
+			}
+		}
 	}
 	index := r.next % len(r.accounts)
 	r.next = (index + 1) % len(r.accounts)
 	account := r.accounts[index]
-	r.bindings[stickyKey] = account.ID
+	r.bindings[stickyKey] = newSessionBinding(account.ID, now)
 	r.rev++
 	r.mu.Unlock()
-	r.persist()
+	r.schedulePersist()
 	return account, true
 }
 
+func (r *Router) evictOldestLocked() bool {
+	oldestKey := ""
+	var oldest int64
+	found := false
+	for session, binding := range r.bindings {
+		lastUsed := binding.lastUsed.Load()
+		if !found || lastUsed < oldest {
+			oldest = lastUsed
+			oldestKey = session
+			found = true
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(r.bindings, oldestKey)
+	r.rev++
+	return true
+}
+
 func (r *Router) Bindings() map[string]string {
+	nowNano := r.now().UnixNano()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make(map[string]string, len(r.bindings))
-	for session, accountID := range r.bindings {
-		out[session] = accountID
+	for session, binding := range r.bindings {
+		if r.expired(binding, nowNano) {
+			continue
+		}
+		out[session] = binding.accountID
 	}
 	return out
 }
 
-func (r *Router) persist() {
+func (r *Router) schedulePersist() {
+	if r.store == nil {
+		return
+	}
+	r.persistMu.Lock()
+	defer r.persistMu.Unlock()
+	if r.persistTimer != nil {
+		return
+	}
+	r.persistGen++
+	gen := r.persistGen
+	delay := r.persistDelay
+	if delay <= 0 {
+		delay = bindingPersistDelay
+	}
+	r.persistTimer = time.AfterFunc(delay, func() {
+		r.persistMu.Lock()
+		if r.persistGen != gen {
+			r.persistMu.Unlock()
+			return
+		}
+		r.persistTimer = nil
+		r.persistMu.Unlock()
+		r.persistNow()
+	})
+}
+
+func (r *Router) Flush() {
+	if r.store == nil {
+		return
+	}
+	r.persistMu.Lock()
+	if r.persistTimer != nil {
+		r.persistTimer.Stop()
+		r.persistTimer = nil
+	}
+	r.persistGen++
+	r.persistMu.Unlock()
+	r.persistNow()
+}
+
+func (r *Router) persistNow() {
 	if r.store == nil {
 		return
 	}
@@ -256,9 +372,13 @@ func (r *Router) persist() {
 		return
 	}
 	rev := r.rev
+	nowNano := r.now().UnixNano()
 	snapshot := make(map[string]string, len(r.bindings))
-	for session, accountID := range r.bindings {
-		snapshot[session] = accountID
+	for session, binding := range r.bindings {
+		if r.expired(binding, nowNano) {
+			continue
+		}
+		snapshot[session] = binding.accountID
 	}
 	r.mu.RUnlock()
 	if err := r.store.Save(snapshot); err != nil {

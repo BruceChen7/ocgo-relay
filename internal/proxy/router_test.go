@@ -5,9 +5,11 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 type memoryBindings struct {
+	mu       sync.Mutex
 	bindings map[string]string
 	saves    int
 	loadErr  error
@@ -15,6 +17,8 @@ type memoryBindings struct {
 }
 
 func (m *memoryBindings) Load() (map[string]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.loadErr != nil {
 		return nil, m.loadErr
 	}
@@ -26,6 +30,8 @@ func (m *memoryBindings) Load() (map[string]string, error) {
 }
 
 func (m *memoryBindings) Save(bindings map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.saveErr != nil {
 		return m.saveErr
 	}
@@ -35,6 +41,12 @@ func (m *memoryBindings) Save(bindings map[string]string) error {
 	}
 	m.saves++
 	return nil
+}
+
+func (m *memoryBindings) counts() (bindings int, saves int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.bindings), m.saves
 }
 
 func testAccounts() []Account {
@@ -57,8 +69,9 @@ func TestRouterSticksAndPersists(t *testing.T) {
 	if !ok || again.ID != first.ID {
 		t.Fatalf("same sticky key moved from %q to %q", first.ID, again.ID)
 	}
-	if store.saves != 1 {
-		t.Fatalf("saves = %d, want 1", store.saves)
+	router.Flush()
+	if _, saves := store.counts(); saves != 1 {
+		t.Fatalf("saves = %d, want 1", saves)
 	}
 
 	reloaded := NewRouter(store, nil)
@@ -86,6 +99,7 @@ func TestRouterSticksAndPersists(t *testing.T) {
 	if !ok || rebound.ID == first.ID || rebound.ID == "" {
 		t.Fatalf("removing bound account should rebind, got %q", rebound.ID)
 	}
+	router.Flush()
 }
 
 func TestRouterDistributesNewSessions(t *testing.T) {
@@ -102,6 +116,7 @@ func TestRouterDistributesNewSessions(t *testing.T) {
 	if counts["acct_a"] != 50 || counts["acct_b"] != 50 {
 		t.Fatalf("round robin counts = %v, want 50/50", counts)
 	}
+	router.Flush()
 }
 
 func TestRouterConcurrentNewSessionsPersist(t *testing.T) {
@@ -123,12 +138,13 @@ func TestRouterConcurrentNewSessionsPersist(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+	router.Flush()
 	bindings := router.Bindings()
 	if len(bindings) != workers {
 		t.Fatalf("bindings = %d, want %d", len(bindings), workers)
 	}
-	if len(store.bindings) != workers {
-		t.Fatalf("persisted bindings = %d, want %d", len(store.bindings), workers)
+	if persisted, _ := store.counts(); persisted != workers {
+		t.Fatalf("persisted bindings = %d, want %d", persisted, workers)
 	}
 }
 
@@ -140,8 +156,12 @@ func TestRouterEmptyStickyDoesNotBind(t *testing.T) {
 	if !ok || account.ID != "acct_a" {
 		t.Fatalf("empty sticky account = %q, want acct_a", account.ID)
 	}
-	if len(router.Bindings()) != 0 || store.saves != 0 {
-		t.Fatalf("empty sticky should not create a binding: %v saves=%d", router.Bindings(), store.saves)
+	if len(router.Bindings()) != 0 {
+		t.Fatalf("empty sticky should not create a binding: %v", router.Bindings())
+	}
+	router.Flush()
+	if _, saves := store.counts(); saves != 0 {
+		t.Fatalf("empty sticky should not persist: saves=%d", saves)
 	}
 }
 
@@ -185,5 +205,102 @@ func TestAccountSuffix(t *testing.T) {
 	}
 	if got := (Account{APIKey: "abc"}).Suffix(); got != "…abc" {
 		t.Errorf("short Suffix = %q", got)
+	}
+}
+
+func TestRouterBindingTTLExpires(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	router := NewRouter(nil, nil)
+	router.now = func() time.Time { return now }
+	router.ttl = time.Hour
+	router.SetAccounts(testAccounts())
+
+	first, ok := router.Resolve("session-ttl")
+	if !ok || first.ID != "acct_a" {
+		t.Fatalf("first account = %q, want acct_a", first.ID)
+	}
+	now = now.Add(30 * time.Minute)
+	if again, _ := router.Resolve("session-ttl"); again.ID != first.ID {
+		t.Fatalf("active session moved after 30m: %q", again.ID)
+	}
+	now = now.Add(40 * time.Minute)
+	if still, _ := router.Resolve("session-ttl"); still.ID != first.ID {
+		t.Fatalf("touched session expired too early: %q", still.ID)
+	}
+	now = now.Add(61 * time.Minute)
+	if got := len(router.Bindings()); got != 0 {
+		t.Fatalf("expired binding still visible: %d", got)
+	}
+	rebound, ok := router.Resolve("session-ttl")
+	if !ok || rebound.ID == first.ID {
+		t.Fatalf("expired session should rebind to another key, got %q", rebound.ID)
+	}
+	if got := len(router.Bindings()); got != 1 {
+		t.Fatalf("bindings after expiry = %d, want 1", got)
+	}
+}
+
+func TestRouterBindingCapEvictsOldest(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	router := NewRouter(nil, nil)
+	router.now = func() time.Time {
+		now = now.Add(time.Millisecond)
+		return now
+	}
+	router.ttl = 0
+	router.maxBindings = 3
+	router.SetAccounts(testAccounts())
+
+	for _, session := range []string{"s1", "s2", "s3", "s1", "s4"} {
+		if _, ok := router.Resolve(session); !ok {
+			t.Fatalf("Resolve(%q) failed", session)
+		}
+	}
+	bindings := router.Bindings()
+	if len(bindings) != 3 {
+		t.Fatalf("bindings = %d, want cap 3", len(bindings))
+	}
+	if _, ok := bindings["s2"]; ok {
+		t.Fatal("oldest untouched binding s2 should be evicted")
+	}
+	for _, session := range []string{"s1", "s3", "s4"} {
+		if _, ok := bindings[session]; !ok {
+			t.Fatalf("recent binding %q should remain", session)
+		}
+	}
+}
+
+func TestRouterPersistenceCoalesces(t *testing.T) {
+	store := &memoryBindings{}
+	router := NewRouter(store, nil)
+	router.persistDelay = time.Hour
+	router.SetAccounts(testAccounts())
+
+	for i := 0; i < 50; i++ {
+		router.Resolve(fmt.Sprintf("session-%d", i))
+	}
+	if _, saves := store.counts(); saves != 0 {
+		t.Fatalf("new bindings should not save synchronously, saves=%d", saves)
+	}
+	router.Flush()
+	persisted, saves := store.counts()
+	if saves != 1 || persisted != 50 {
+		t.Fatalf("after flush: bindings=%d saves=%d, want 50/1", persisted, saves)
+	}
+	router.Resolve("session-extra")
+	router.Flush()
+	persisted, saves = store.counts()
+	if saves != 2 || persisted != 51 {
+		t.Fatalf("after second flush: bindings=%d saves=%d, want 51/2", persisted, saves)
+	}
+}
+
+func TestRouterDefaultBindingPolicy(t *testing.T) {
+	router := NewRouter(nil, nil)
+	if router.ttl != 12*time.Hour {
+		t.Fatalf("default binding TTL = %v, want 12h", router.ttl)
+	}
+	if router.maxBindings != 4096 {
+		t.Fatalf("default max bindings = %d, want 4096", router.maxBindings)
 	}
 }
