@@ -591,3 +591,87 @@ func TestStopFlushesBindings(t *testing.T) {
 		t.Fatalf("Stop should flush bindings: bindings=%d saves=%d", persisted, saves)
 	}
 }
+
+func TestSessionProbePreservesBody(t *testing.T) {
+	type seenRequest struct {
+		body          string
+		sessionHeader string
+		auth          string
+	}
+	var mu sync.Mutex
+	var seen seenRequest
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seen = seenRequest{body: string(body), sessionHeader: r.Header.Get("x-opencode-session"), auth: r.Header.Get("Authorization")}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	gateway, err := New(Config{
+		ListenAddr:      "127.0.0.1:0",
+		UpstreamBaseURL: upstream.URL + "/inference/go",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway.SetAccounts([]Account{{ID: "acct_a", APIKey: "oc_sk_key_a"}})
+	if err := gateway.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = gateway.Stop(ctx)
+	})
+
+	largeContent := strings.Repeat("x", maxSessionProbeBytes+1024)
+	largeBody := `{"model":"glm-5.3","messages":[{"role":"system","content":"` + largeContent + `"},{"role":"user","content":"hello"}]}`
+	cases := []struct {
+		name          string
+		body          string
+		contentType   string
+		unknownLength bool
+	}{
+		{"small json", `{"model":"glm-5.3","messages":[{"role":"user","content":"hello"}]}`, "application/json", false},
+		{"malformed json", `{"messages":[`, "application/json", false},
+		{"non-json content", "binary\x00payload", "application/octet-stream", false},
+		{"large json known length", largeBody, "application/json", false},
+		{"large json unknown length", largeBody, "application/json", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, "http://"+gateway.Addr()+"/v1/chat/completions", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", tc.contentType)
+			if tc.unknownLength {
+				req.ContentLength = -1
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("request: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			mu.Lock()
+			got := seen
+			mu.Unlock()
+			if got.body != tc.body {
+				t.Fatalf("upstream body mismatch: got %d bytes, want %d", len(got.body), len(tc.body))
+			}
+			if !strings.HasPrefix(got.sessionHeader, "ses_") || len(got.sessionHeader) != len("ses_")+10 {
+				t.Fatalf("upstream session header = %q", got.sessionHeader)
+			}
+			if got.auth != "Bearer oc_sk_key_a" {
+				t.Fatalf("upstream auth = %q", got.auth)
+			}
+		})
+	}
+}
