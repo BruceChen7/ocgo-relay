@@ -1,7 +1,9 @@
 SHELL := /bin/bash
 
 APP_NAME := OCGoRelay
+APP_ID := dev.mingchen.ocgorelay
 VERSION := 0.1.0
+SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | awk -F'"' 'NR==1 {print $$2}')
 BUILD_DIR := dist/$(APP_NAME)-$(VERSION)-macos_arm64
 APP := $(BUILD_DIR)/$(APP_NAME).app
 
@@ -17,7 +19,12 @@ test:
 	go tool nsgo test . ./internal/...
 
 build:
-	go tool nsgo build -target macos_arm64 -sign -
+	@if [ -n "$(strip $(SIGN_IDENTITY))" ]; then \
+		go tool nsgo build -target macos_arm64 -sign "$(SIGN_IDENTITY)"; \
+	else \
+		go tool nsgo build -target macos_arm64 -sign - && \
+		codesign --force --sign - --requirements '=designated => identifier "$(APP_ID)"' "$(APP)"; \
+	fi
 
 dev:
 	go tool nsgo dev

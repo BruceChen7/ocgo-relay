@@ -22,6 +22,8 @@ make dev      # 开发模式（热重载）
 
 构建产物位于 `dist/OCGoRelay-0.1.0-macos_arm64/OCGoRelay.app`。
 
+`make build` 会优先使用本机钥匙串里的代码签名身份（可用 `SIGN_IDENTITY="..."` 覆盖），这样每次重打包的签名身份保持不变，macOS 钥匙串不会每次启动都要求输入登录密码；没有可用身份时回退到 ad-hoc 签名，并把 designated requirement 固定为 bundle id。首次从旧的 ad-hoc 构建切换到新签名时，钥匙串可能再询问一次，选择「始终允许」即可。
+
 ## 首次使用
 
 1. 点击菜单栏的 OCGo Relay 图标。
