@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -75,7 +76,8 @@ type keyStore interface {
 }
 
 type secretKeyStore struct {
-	secrets core.Secrets
+	secrets       core.Secrets
+	selectionPath string
 }
 
 func parseKeyState(raw string) (keyState, error) {
@@ -98,29 +100,34 @@ func parseKeyState(raw string) (keyState, error) {
 }
 
 func (s secretKeyStore) Load() (keyState, error) {
+	var state keyState
 	raw, ok, err := s.secrets.Get(secretAccount)
 	if err != nil {
 		return keyState{}, err
 	}
 	if ok && strings.TrimSpace(raw) != "" {
-		return parseKeyState(raw)
+		state, err = parseKeyState(raw)
+		if err != nil {
+			return keyState{}, err
+		}
+	} else {
+		legacy, legacyOK, err := s.secrets.Get(legacySecretAccount)
+		if err != nil {
+			return keyState{}, err
+		}
+		if legacyOK {
+			state = keyState{Keys: normalizeKeys([]string{legacy})}
+		}
 	}
-	legacy, ok, err := s.secrets.Get(legacySecretAccount)
-	if err != nil {
-		return keyState{}, err
+	if ids, ok := readSelectionFile(s.selectionPath); ok {
+		state.Selected = ids
 	}
-	if ok {
-		return keyState{Keys: normalizeKeys([]string{legacy})}, nil
-	}
-	return keyState{}, nil
+	return state, nil
 }
 
 func (s secretKeyStore) Save(state keyState) error {
-	state = keyState{
-		Keys:     normalizeKeys(state.Keys),
-		Selected: append([]string(nil), state.Selected...),
-	}
-	data, err := json.Marshal(state)
+	keys := normalizeKeys(state.Keys)
+	data, err := json.Marshal(keys)
 	if err != nil {
 		return err
 	}
@@ -128,11 +135,44 @@ func (s secretKeyStore) Save(state keyState) error {
 		return err
 	}
 	_ = s.secrets.Delete(legacySecretAccount)
-	return nil
+	return writeSelectionFile(s.selectionPath, state.Selected)
 }
 
 func normalizeKeys(keys []string) []string {
 	return proxy.KeysFromAccounts(proxy.AccountsFromKeys(keys))
+}
+
+func readSelectionFile(path string) ([]string, bool) {
+	if path == "" {
+		return nil, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	var ids []string
+	if err := json.Unmarshal(data, &ids); err != nil {
+		return nil, false
+	}
+	return ids, true
+}
+
+func writeSelectionFile(path string, ids []string) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(append([]string(nil), ids...))
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 type Controller struct {
