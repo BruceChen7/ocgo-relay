@@ -282,3 +282,47 @@ func TestQuotaRoutingAndRebind(t *testing.T) {
 		t.Fatalf("all limited status = %d, want 429", response.StatusCode)
 	}
 }
+
+func TestQuotaSelectionToggleFromHomeAndKeyPage(t *testing.T) {
+	now := time.Now()
+	fetcher := newFakeQuotaFetcher()
+	keyA, keyB, keyC := "oc_sk_key_a", "oc_sk_key_b", "oc_sk_key_c"
+	idA, idB, idC := proxy.AccountID(keyA), proxy.AccountID(keyB), proxy.AccountID(keyC)
+	fetcher.set(keyA, testUsageQuota(now, 82, 64, 88, proxy.QuotaOK), nil)
+	fetcher.set(keyB, testUsageQuota(now, 38, 71, 92, proxy.QuotaOK), nil)
+	fetcher.set(keyC, testUsageQuota(now, 0, 91, 78, proxy.QuotaRateLimited), nil)
+	store := &fakeStore{keys: []string{keyA, keyB, keyC}}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ctl := NewController(cx, quotaAppConfig(store, (&fakeValidator{}).Validate, fetcher))
+		ctl.Start()
+		return ctl.panelView(cx)
+	}, nsgotest.Size(420, 900))
+	app.WaitUntil(3*time.Second, func() bool {
+		return app.Exists("id:home-remaining-"+idA) && app.Find("id:home-remaining-"+idA).Text == "82%"
+	})
+	app.Press("id:account-select-" + idB)
+	app.WaitUntil(2*time.Second, func() bool {
+		return app.Find("id:menu-key-count").Text == "2 / 3" && !app.Exists("id:quota-row-"+idB)
+	})
+	if !app.Exists("id:quota-row-"+idA) || !app.Exists("id:quota-row-"+idC) {
+		t.Fatal("remaining two selected keys should show on home")
+	}
+	app.Press("id:menu-key")
+	app.WaitFor("id:account-row-"+idB, 2*time.Second)
+	if got := app.Find("id:account-selected-count").Text; got != "已选 2 / 3" {
+		t.Fatalf("selected count after home toggle = %q", got)
+	}
+	if app.Find("id:account-select-" + idB).Props.Checked {
+		t.Fatal("deselected key should be unchecked on key page")
+	}
+	app.Press("id:account-select-" + idB)
+	app.WaitUntil(2*time.Second, func() bool {
+		return app.Find("id:account-selected-count").Text == "已选 3 / 3" &&
+			app.Find("id:account-select-"+idB).Props.Checked
+	})
+	app.Press("id:key-close")
+	app.WaitFor("id:quota-row-"+idB, 2*time.Second)
+	if got := app.Find("id:menu-key-count").Text; got != "3 / 3" {
+		t.Fatalf("menu key count after reselect = %q", got)
+	}
+}
