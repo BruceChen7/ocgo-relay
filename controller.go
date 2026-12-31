@@ -23,6 +23,7 @@ const (
 	appVersion          = "0.1.0"
 	secretAccount       = "opencode-go-accounts-v1"
 	legacySecretAccount = "opencode-go-api-key"
+	legacyAppID         = "dev.mingchen.ocgorelay"
 	consoleURL          = "https://opencode.ai/console"
 	panelWidth          = 380
 )
@@ -99,24 +100,46 @@ func parseKeyState(raw string) (keyState, error) {
 	return keyState{Keys: normalizeKeys(state.Keys), Selected: append([]string(nil), state.Selected...)}, nil
 }
 
+func (s secretKeyStore) secretSources() []core.Secrets {
+	sources := []core.Secrets{s.secrets}
+	if s.secrets.Service != "" && s.secrets.Service != legacyAppID {
+		legacy := s.secrets
+		legacy.Service = legacyAppID
+		sources = append(sources, legacy)
+	}
+	return sources
+}
+
 func (s secretKeyStore) Load() (keyState, error) {
 	var state keyState
-	raw, ok, err := s.secrets.Get(secretAccount)
-	if err != nil {
-		return keyState{}, err
-	}
-	if ok && strings.TrimSpace(raw) != "" {
-		state, err = parseKeyState(raw)
+	for index, source := range s.secretSources() {
+		raw, ok, err := source.Get(secretAccount)
 		if err != nil {
 			return keyState{}, err
 		}
-	} else {
-		legacy, legacyOK, err := s.secrets.Get(legacySecretAccount)
+		if ok && strings.TrimSpace(raw) != "" {
+			state, err = parseKeyState(raw)
+			if err != nil {
+				return keyState{}, err
+			}
+			if index > 0 {
+				_ = s.secrets.Set(secretAccount, raw)
+			}
+			break
+		}
+		legacy, legacyOK, err := source.Get(legacySecretAccount)
 		if err != nil {
 			return keyState{}, err
 		}
 		if legacyOK {
-			state = keyState{Keys: normalizeKeys([]string{legacy})}
+			keys := normalizeKeys([]string{legacy})
+			state = keyState{Keys: keys}
+			if index > 0 {
+				if data, err := json.Marshal(keys); err == nil {
+					_ = s.secrets.Set(secretAccount, string(data))
+				}
+			}
+			break
 		}
 	}
 	if ids, ok := readSelectionFile(s.selectionPath); ok {
