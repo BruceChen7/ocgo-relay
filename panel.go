@@ -55,6 +55,7 @@ func (c *Controller) panelView(cx *core.Scope) core.Node {
 				Style: core.Style{
 					Direction:    core.Column,
 					Width:        core.Pt(336),
+					MaxHeight:    core.Pt(636),
 					Padding:      core.Edges{Top: 13, Right: 13, Bottom: 9, Left: 13},
 					Background:   colCard,
 					BorderWidth:  1,
@@ -67,12 +68,21 @@ func (c *Controller) panelView(cx *core.Scope) core.Node {
 				Children: []core.Node{
 					core.Show{
 						When: func() bool { return c.view.Get() == ViewKeyForm },
-						Then: func(*core.Scope) core.Node { return c.keyFormView() },
-						Else: func(*core.Scope) core.Node { return c.homeView() },
+						Then: func(*core.Scope) core.Node { return c.scrollView(c.keyFormView()) },
+						Else: func(*core.Scope) core.Node { return c.scrollView(c.homeView()) },
 					},
 				},
 			},
 		},
+	}
+}
+
+func (c *Controller) scrollView(content core.Node) core.Node {
+	return ui.ScrollView{
+		EdgeColor:    func() core.Color { return colCard },
+		Style:        core.Style{FlexGrow: 1, MinHeight: core.Pt(0)},
+		ContentStyle: core.Style{Direction: core.Column},
+		Children:     []core.Node{content},
 	}
 }
 
@@ -210,7 +220,7 @@ func (c *Controller) keyFormView() core.Node {
 						Placeholder:    "oc_sk_...",
 						MaskedFunc:     func() bool { return !c.keyVisible.Get() },
 						Disabled:       func() bool { return c.validation.Get().Phase == ValidationChecking },
-						AutoFocus:      true,
+						AutoFocus:      len(c.keys.Get().accounts) == 0,
 						NoAutoCorrect:  true,
 						AutoCapitalize: core.AutoCapitalizeNone,
 						OnFocus:        func() { c.keyFocused.Set(true) },
@@ -307,7 +317,7 @@ func (c *Controller) accountSelectButton(accountID string, on bool, active int) 
 			}
 			return on && active <= 1
 		},
-		HitSlop:  core.All(4),
+		HitSlop:  core.All(7),
 		OnPress:  func(core.PressEvent) { c.toggleAccount(accountID) },
 		Style:    style,
 		Children: children,

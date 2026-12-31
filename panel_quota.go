@@ -131,23 +131,6 @@ func quotaBar(height core.Points, percent int, fill, track core.Color) core.Node
 	}
 }
 
-func quotaCheck() core.Node {
-	return core.View{
-		Style: core.Style{
-			Width:          core.Pt(16),
-			Height:         core.Pt(16),
-			CornerRadius:   8,
-			Background:     colGo,
-			AlignItems:     core.AlignCenter,
-			JustifyContent: core.JustifyCenter,
-			FlexShrink:     core.NoShrink,
-		},
-		Children: []core.Node{
-			core.Icon{SVG: lucide.Check(), Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), Color: colAccentText}},
-		},
-	}
-}
-
 func quotaUpdatedText(view quotaView, now time.Time) string {
 	if view.hasQuota && view.fresh {
 		age := now.Sub(view.fetchedAt)
@@ -240,6 +223,7 @@ func (c *Controller) quotaSection() core.Node {
 	state := c.keys.Get()
 	selected := selectedAccounts(state.accounts, state.selected)
 	ordered := proxy.SortAccountsByQuota(selected, set.snapshots, now)
+	active := selectedCount(state.accounts, state.selected)
 	rows := make([]core.Node, 0, len(ordered)+2)
 	rank := 0
 	for i, account := range ordered {
@@ -251,7 +235,7 @@ func (c *Controller) quotaSection() core.Node {
 			rowRank = rank
 		}
 		if i < 2 {
-			rows = append(rows, c.quotaHomeRow(account, view, level, label, rowRank, i == 0, now))
+			rows = append(rows, c.quotaHomeRow(account, active, view, level, label, rowRank, i == 0, now))
 		} else {
 			rows = append(rows, c.quotaCompactRow(account, view, level, label, now))
 		}
@@ -283,7 +267,7 @@ func (c *Controller) quotaSection() core.Node {
 	return core.View{TestID: "quota-section", Children: children}
 }
 
-func (c *Controller) quotaHomeRow(account proxy.Account, view quotaView, level quotaLevel, label string, rank int, first bool, now time.Time) core.Node {
+func (c *Controller) quotaHomeRow(account proxy.Account, active int, view quotaView, level quotaLevel, label string, rank int, first bool, now time.Time) core.Node {
 	rowStyle := core.Style{
 		Direction:    core.Column,
 		Margin:       core.Edges{Top: 6},
@@ -298,7 +282,7 @@ func (c *Controller) quotaHomeRow(account proxy.Account, view quotaView, level q
 		rowStyle.BorderColor = colGoBorder
 	}
 	topChildren := []core.Node{
-		quotaCheck(),
+		c.accountSelectButton(account.ID, true, active),
 		core.Text{Content: maskKey(account.APIKey), Style: core.Style{FontFamily: core.FontMonospace, FontSize: 10.5, LineHeight: 14, Color: colInk}},
 		core.View{Style: core.Style{FlexGrow: 1}},
 	}
