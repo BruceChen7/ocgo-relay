@@ -47,7 +47,7 @@ func (c *Controller) ensurePanel() *desktop.Window {
 	if c.panel == nil {
 		c.panel = desktop.OpenPanel(c.app, desktop.PanelOptions{
 			Width:       panelWidth,
-			Height:      680,
+			Height:      900,
 			FitContent:  true,
 			Transparent: true,
 			HideOnBlur:  true,

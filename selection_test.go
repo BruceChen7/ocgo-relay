@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/bofengqiye/ocgo-relay/internal/proxy"
@@ -88,5 +90,26 @@ func TestParseKeyState(t *testing.T) {
 
 	if _, err := parseKeyState(`{`); err == nil {
 		t.Fatal("malformed state should fail")
+	}
+}
+
+func TestSelectionFileRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "selection.json")
+	if ids, ok := readSelectionFile(path); ok || ids != nil {
+		t.Fatalf("missing selection file = %v ok=%v", ids, ok)
+	}
+	want := []string{"acct_a", "acct_c"}
+	if err := writeSelectionFile(path, want); err != nil {
+		t.Fatalf("writeSelectionFile: %v", err)
+	}
+	got, ok := readSelectionFile(path)
+	if !ok || len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("readSelectionFile = %v ok=%v, want %v", got, ok, want)
+	}
+	if err := os.WriteFile(path, []byte(`not-json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readSelectionFile(path); ok {
+		t.Fatal("malformed selection file should be ignored")
 	}
 }

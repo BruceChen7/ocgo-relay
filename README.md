@@ -13,9 +13,12 @@ macOS 菜单栏小工具：把 OpenCode Go 订阅变成本机的 OpenAI / Anthro
 make deps     # 安装 .mise.toml 里的工具
 make test     # 运行测试
 make build    # 构建 macOS App 到 dist/
-make run      # 构建并打开 App
+make run      # 构建，先退出已运行的实例，再打开 dist/ 里的 App
+make install  # 构建并替换 /Applications/OCGoRelay.app 后启动
 make dev      # 开发模式（热重载）
 ```
+
+`make run` 和 `make install` 会先退出正在运行的 OCGoRelay，避免旧实例占用单实例锁或 8787 端口。替换安装版请用 `make install`。
 
 构建产物位于 `dist/OCGoRelay-0.1.0-macos_arm64/OCGoRelay.app`。
 
@@ -30,7 +33,7 @@ make dev      # 开发模式（热重载）
 
 每个 Key 的额度来自 OpenCode Go 的 `GET /v1/usage`（5 小时 / 周 / 月三个窗口），每 60 秒自动刷新，也可在首页或密钥页手动刷新。额度读取失败时保留上次结果并标记为已过期，超过 5 分钟未更新视为未知，排在已知额度之后；所有已选 Key 的 5 小时额度都用完时，网关返回 429。
 
-密钥保存在 macOS 钥匙串中，不会写入日志或配置文件。
+密钥保存在 macOS 钥匙串中，不会写入日志；选中状态保存在本机 `Application Support` 的 `selection.json`，钥匙串里的密钥沿用旧的数组格式以兼容旧版。
 
 ## 客户端接入
 
