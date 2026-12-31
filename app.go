@@ -52,6 +52,9 @@ func defaultControllerConfig(app *core.Scope) controllerConfig {
 		Validate: func(ctx context.Context, key string) (proxy.KeyInfo, error) {
 			return proxy.ValidateKey(ctx, proxy.DefaultUpstreamBaseURL, key, nil)
 		},
+		FetchQuota: func(ctx context.Context, key string) (proxy.UsageQuota, error) {
+			return proxy.FetchQuota(ctx, proxy.DefaultUpstreamBaseURL, key, nil)
+		},
 		LogPath: logPath,
 		Logf:    logf,
 	}

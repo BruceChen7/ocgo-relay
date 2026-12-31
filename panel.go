@@ -7,8 +7,6 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
-
-	"github.com/bofengqiye/ocgo-relay/internal/proxy"
 )
 
 var (
@@ -154,7 +152,7 @@ func (c *Controller) keyFormView() core.Node {
 			core.Text{
 				ContentFunc: func() string {
 					if len(c.keys.Get().accounts) > 0 {
-						return "选中的密钥参与路由；同一会话（含子代理）固定使用一个 Key。新会话在选中的密钥间轮询。"
+						return "选中的密钥参与路由；同一会话（含子代理）固定使用一个 Key。新会话按 5 小时剩余额度选路。"
 					}
 					return "在 OpenCode Console → API keys 创建个人密钥，以 oc_sk_ 开头。"
 				},
@@ -172,9 +170,11 @@ func (c *Controller) keyFormView() core.Node {
 						Children: []core.Node{
 							c.selectionHeader(),
 							core.Dynamic(func(*core.Scope) core.Node { return c.accountList() }),
+							c.quotaRefreshRow("quota-refresh-key", "刷新全部额度"),
+							c.quotaRulesCallout(),
 							core.Text{
 								TestID:  "account-hint",
-								Content: "未选中的密钥仍保留在本机，但不参与路由。",
+								Content: "未选中的密钥仍保留在本机，但不参与路由。额度读取失败或超过 5 分钟未更新时显示「已过期 / 额度未知」，排在已知额度之后。",
 								Style:   core.Style{FontSize: 8.5, LineHeight: 12, Color: colFaint, Margin: core.Edges{Top: 6}, Padding: core.Edges{Left: 2, Right: 2}},
 							},
 							divider(),
@@ -257,7 +257,7 @@ func (c *Controller) selectionHeader() core.Node {
 		},
 		Children: []core.Node{
 			core.Text{
-				Content: "参与路由",
+				Content: "参与路由 · 按 5 小时剩余排序",
 				Style:   core.Style{FontSize: 8.5, LineHeight: 11, FontFamily: core.FontMonospace, Color: colFaint},
 			},
 			core.Text{
@@ -312,73 +312,6 @@ func (c *Controller) accountSelectButton(accountID string, on bool, active int) 
 		Style:    style,
 		Children: children,
 	}
-}
-
-func (c *Controller) accountList() core.Node {
-	state := c.keys.Get()
-	accounts := state.accounts
-	selected := state.selected
-	active := selectedCount(accounts, selected)
-	rows := make([]core.Node, 0, len(accounts))
-	for _, account := range accounts {
-		account := account
-		on := selected[account.ID]
-		keyColor := colInk
-		if !on {
-			keyColor = colOffText
-		}
-		rowChildren := []core.Node{
-			c.accountSelectButton(account.ID, on, active),
-			core.Text{
-				TestID:  "account-key-" + account.ID,
-				Content: maskKey(account.APIKey),
-				Style:   core.Style{FontFamily: core.FontMonospace, FontSize: 10.5, LineHeight: 14, Color: keyColor},
-			},
-			core.View{Style: core.Style{FlexGrow: 1}},
-		}
-		if len(accounts) > 1 {
-			removeColor := colMuted
-			if !on {
-				removeColor = colOffRemove
-			}
-			rowChildren = append(rowChildren, base.Button{
-				TestID:  "account-remove-" + account.ID,
-				Label:   "移除 Key",
-				OnPress: func(core.PressEvent) { c.removeAccount(account.ID) },
-				Style: core.Style{
-					Width:          core.Pt(24),
-					Height:         core.Pt(24),
-					CornerRadius:   6,
-					AlignItems:     core.AlignCenter,
-					JustifyContent: core.JustifyCenter,
-					Hover:          &core.Style{Background: colHover},
-				},
-				Children: []core.Node{
-					core.Icon{SVG: lucide.X(), Style: core.Style{Width: core.Pt(12), Height: core.Pt(12), Color: removeColor}},
-				},
-			})
-		} else {
-			rowChildren = append(rowChildren, core.Text{Content: "已保存", Style: core.Style{FontSize: 8.5, LineHeight: 11, Color: colFaint}})
-		}
-		rowStyle := core.Style{
-			Direction:    core.Row,
-			AlignItems:   core.AlignCenter,
-			Gap:          8,
-			Height:       core.Pt(34),
-			Padding:      core.Edges{Left: 9, Right: 5},
-			Background:   colInset,
-			BorderWidth:  1,
-			BorderColor:  colInsetBorder,
-			CornerRadius: 8,
-			Margin:       core.Edges{Bottom: 5},
-		}
-		if on {
-			rowStyle.Background = colGoTint
-			rowStyle.BorderColor = colGoBorder
-		}
-		rows = append(rows, core.View{Style: rowStyle, Children: rowChildren})
-	}
-	return core.View{TestID: "account-list", Style: core.Style{Margin: core.Edges{Top: 6}}, Children: rows}
 }
 
 func (c *Controller) header(keyForm bool) core.Node {
@@ -581,117 +514,7 @@ func (c *Controller) endpointSection() core.Node {
 					},
 				},
 			},
-			c.routingSection(),
-		},
-	}
-}
-
-func (c *Controller) routingSection() core.Node {
-	return core.View{
-		TestID: "route-section",
-		Style:  core.Style{Margin: core.Edges{Top: 11}},
-		Children: []core.Node{
-			core.View{
-				Style: core.Style{
-					Direction:      core.Row,
-					AlignItems:     core.AlignCenter,
-					JustifyContent: core.JustifySpaceBetween,
-					Padding:        core.Edges{Left: 2, Right: 2},
-				},
-				Children: []core.Node{
-					core.Text{Content: "路由密钥", Style: core.Style{FontSize: 8.5, LineHeight: 11, Color: colFaint}},
-					core.Text{
-						TestID: "route-count",
-						ContentFunc: func() string {
-							state := c.keys.Get()
-							return fmt.Sprintf("%d / %d 参与路由", selectedCount(state.accounts, state.selected), len(state.accounts))
-						},
-						Style: core.Style{FontSize: 8.5, LineHeight: 11, FontFamily: core.FontMonospace, Color: colGo},
-					},
-				},
-			},
-			core.Dynamic(func(*core.Scope) core.Node { return c.routingChips() }),
-			core.Text{
-				TestID: "route-note",
-				ContentFunc: func() string {
-					state := c.keys.Get()
-					count := selectedCount(state.accounts, state.selected)
-					if count > 2 {
-						return fmt.Sprintf("新会话在选中的 %d 个密钥间轮询；点 +%d 查看全部。", count, count-2)
-					}
-					return "新会话在选中的密钥间轮询；同一会话固定使用同一个 Key。"
-				},
-				Style: core.Style{FontSize: 8.5, LineHeight: 12, Color: colFaint, Margin: core.Edges{Top: 5}, Padding: core.Edges{Left: 2, Right: 2}},
-			},
-		},
-	}
-}
-
-func (c *Controller) routingChips() core.Node {
-	state := c.keys.Get()
-	active := selectedAccounts(state.accounts, state.selected)
-	shown := active
-	if len(shown) > 2 {
-		shown = shown[:2]
-	}
-	children := make([]core.Node, 0, len(shown)+1)
-	for _, account := range shown {
-		children = append(children, c.routeChip(account))
-	}
-	if len(active) > 2 {
-		children = append(children, c.routeMoreButton(len(active)-2))
-	}
-	return core.View{
-		TestID:   "route-chips",
-		Style:    core.Style{Direction: core.Row, Gap: 6, Margin: core.Edges{Top: 6}},
-		Children: children,
-	}
-}
-
-func (c *Controller) routeChip(account proxy.Account) core.Node {
-	return core.View{
-		TestID: "route-chip-" + account.ID,
-		Style: core.Style{
-			FlexGrow:     1,
-			Height:       core.Pt(30),
-			Padding:      core.Edges{Left: 8, Right: 8},
-			Direction:    core.Row,
-			AlignItems:   core.AlignCenter,
-			Gap:          5,
-			Background:   colGoTint,
-			BorderWidth:  1,
-			BorderColor:  colGoBorder,
-			CornerRadius: 8,
-		},
-		Children: []core.Node{
-			core.Icon{SVG: lucide.Check(), Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), Color: colGo}},
-			core.Text{Content: maskKey(account.APIKey), Style: core.Style{FontFamily: core.FontMonospace, FontSize: 9.5, LineHeight: 13, Color: colInk}},
-		},
-	}
-}
-
-func (c *Controller) routeMoreButton(count int) core.Node {
-	return base.Button{
-		TestID:  "route-more",
-		Label:   fmt.Sprintf("查看其余 %d 个参与路由的密钥", count),
-		OnPress: func(core.PressEvent) { c.openKeyForm() },
-		Style: core.Style{
-			Width:          core.Pt(44),
-			Height:         core.Pt(30),
-			CornerRadius:   8,
-			Background:     colGoTint,
-			BorderWidth:    1,
-			BorderColor:    colGoBorder,
-			Direction:      core.Row,
-			AlignItems:     core.AlignCenter,
-			JustifyContent: core.JustifyCenter,
-			Gap:            1,
-			FlexShrink:     core.NoShrink,
-			Hover:          &core.Style{Background: colGoTintHover},
-		},
-		Children: []core.Node{
-			core.Text{Content: fmt.Sprintf("+%d", count), Style: core.Style{FontFamily: core.FontMonospace, FontSize: 9.5, LineHeight: 13, Color: colGo}},
-			core.Icon{SVG: lucide.ChevronRight(), Style: core.Style{Width: core.Pt(8), Height: core.Pt(8), Color: colGo}},
+			core.Dynamic(func(*core.Scope) core.Node { return c.quotaSection() }),
 		},
 	}
 }

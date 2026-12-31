@@ -64,6 +64,7 @@ type controllerConfig struct {
 	Store           keyStore
 	Bindings        proxy.BindingStore
 	Validate        func(context.Context, string) (proxy.KeyInfo, error)
+	FetchQuota      func(context.Context, string) (proxy.UsageQuota, error)
 	LogPath         string
 	Logf            func(format string, args ...any)
 }
@@ -142,6 +143,7 @@ type Controller struct {
 	endpoint string
 
 	keys          *core.Signal[keySet]
+	quotas        *core.Signal[quotaSet]
 	phase         *core.Signal[ProxyPhase]
 	view          *core.Signal[PanelView]
 	validation    *core.Signal[Validation]
@@ -153,11 +155,13 @@ type Controller struct {
 	notice        *core.Signal[string]
 	copied        *core.Signal[bool]
 
-	baseCtx      context.Context
-	baseCancel   context.CancelFunc
-	startedUnix  atomic.Int64
-	loginTouched atomic.Bool
-	keyGen       atomic.Int64
+	baseCtx         context.Context
+	baseCancel      context.CancelFunc
+	startedUnix     atomic.Int64
+	loginTouched    atomic.Bool
+	keyGen          atomic.Int64
+	quotaRefreshing atomic.Bool
+	quotaPending    atomic.Bool
 
 	panel *desktop.Window
 	tray  *desktop.Tray
@@ -185,6 +189,7 @@ func NewController(app *core.Scope, cfg controllerConfig) *Controller {
 		logf:          cfg.Logf,
 		endpoint:      "http://" + cfg.ListenAddr,
 		keys:          core.NewSignalFunc(app, keySet{selected: map[string]bool{}}, nil),
+		quotas:        core.NewSignalFunc(app, quotaSet{snapshots: map[string]proxy.QuotaSnapshot{}}, nil),
 		phase:         core.NewSignal(app, PhaseLoading),
 		view:          core.NewSignal(app, ViewHome),
 		validation:    core.NewSignal(app, Validation{Phase: ValidationIdle}),
@@ -237,6 +242,9 @@ func (c *Controller) Start() {
 		})
 	})
 	go c.loadKey()
+	if c.cfg.FetchQuota != nil {
+		go c.quotaLoop()
+	}
 }
 
 func (c *Controller) post(fn func()) { c.app.Post(fn) }
@@ -265,6 +273,7 @@ func (c *Controller) loadKey() {
 			c.phase.Set(PhaseNoKey)
 			return
 		}
+		c.refreshQuotas()
 		c.phase.Set(PhaseStopped)
 		c.beginStart()
 	})
@@ -284,6 +293,7 @@ func (c *Controller) applyKeyState(accounts []proxy.Account, selected map[string
 	if c.proxy != nil {
 		c.proxy.SetAccounts(selectedAccounts(next.accounts, next.selected))
 	}
+	c.pruneQuotas()
 }
 
 func (c *Controller) saveKeyState(accounts []proxy.Account, selected map[string]bool) bool {
@@ -503,6 +513,7 @@ func (c *Controller) submitKey() {
 				return
 			}
 			c.applyKeyState(nextAccounts, nextSelected)
+			c.refreshQuotas()
 			c.validation.Set(Validation{Phase: ValidationOK, Message: message})
 			c.keyDraft.Set("")
 			c.keyVisible.Set(false)
