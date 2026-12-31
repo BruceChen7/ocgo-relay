@@ -34,7 +34,30 @@ func runApp(app *core.Scope, cfg controllerConfig) *Controller {
 	return c
 }
 
+func migrateLegacyDataDir(newDir string) {
+	legacyDir := filepath.Join(filepath.Dir(newDir), legacyAppID)
+	if legacyDir == newDir {
+		return
+	}
+	for _, name := range []string{"selection.json", "bindings.json"} {
+		newPath := filepath.Join(newDir, name)
+		if _, err := os.Stat(newPath); err == nil {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(legacyDir, name))
+		if err != nil {
+			continue
+		}
+		if err := os.MkdirAll(newDir, 0o700); err != nil {
+			continue
+		}
+		_ = os.WriteFile(newPath, data, 0o600)
+	}
+}
+
 func defaultControllerConfig(app *core.Scope) controllerConfig {
+	dataDir := app.DataDir()
+	migrateLegacyDataDir(dataDir)
 	logPath := filepath.Join(app.LogsDir(), "ocgo-relay.log")
 	logf := func(string, ...any) {}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err == nil {
@@ -49,9 +72,9 @@ func defaultControllerConfig(app *core.Scope) controllerConfig {
 		UpstreamBaseURL: proxy.DefaultUpstreamBaseURL,
 		Store: secretKeyStore{
 			secrets:       app.Secrets(),
-			selectionPath: filepath.Join(app.DataDir(), "selection.json"),
+			selectionPath: filepath.Join(dataDir, "selection.json"),
 		},
-		Bindings: proxy.FileBindingStore{Path: filepath.Join(app.DataDir(), "bindings.json")},
+		Bindings: proxy.FileBindingStore{Path: filepath.Join(dataDir, "bindings.json")},
 		Validate: func(ctx context.Context, key string) (proxy.KeyInfo, error) {
 			return proxy.ValidateKey(ctx, proxy.DefaultUpstreamBaseURL, key, nil)
 		},
