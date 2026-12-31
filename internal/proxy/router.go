@@ -71,6 +71,11 @@ const (
 	bindingPersistDelay = 500 * time.Millisecond
 )
 
+var (
+	ErrNoAccounts     = errors.New("no accounts")
+	ErrAllRateLimited = errors.New("all accounts rate-limited")
+)
+
 type BindingStore interface {
 	Load() (map[string]string, error)
 	Save(map[string]string) error
@@ -141,6 +146,7 @@ type Router struct {
 	persistGen   uint64
 	accounts     []Account
 	byID         map[string]Account
+	quotas       map[string]QuotaSnapshot
 	bindings     map[string]*sessionBinding
 	next         int
 	store        BindingStore
@@ -159,6 +165,7 @@ func NewRouter(store BindingStore, logf func(format string, args ...any)) *Route
 	}
 	router := &Router{
 		byID:         map[string]Account{},
+		quotas:       map[string]QuotaSnapshot{},
 		bindings:     map[string]*sessionBinding{},
 		store:        store,
 		logf:         logf,
@@ -226,28 +233,100 @@ func (r *Router) SetAccounts(accounts []Account) {
 	}
 }
 
+func (r *Router) SetQuotas(quotas map[string]QuotaSnapshot) {
+	clean := make(map[string]QuotaSnapshot, len(quotas))
+	for id, snapshot := range quotas {
+		if snapshot.Quota != nil {
+			quota := *snapshot.Quota
+			snapshot.Quota = &quota
+		}
+		clean[id] = snapshot
+	}
+	r.mu.Lock()
+	r.quotas = clean
+	r.mu.Unlock()
+}
+
 func (r *Router) expired(binding *sessionBinding, nowNano int64) bool {
 	return r.ttl > 0 && nowNano-binding.lastUsed.Load() > int64(r.ttl)
 }
 
-func (r *Router) Resolve(stickyKey string) (Account, bool) {
+func (r *Router) pickLocked(now time.Time, advance bool) (Account, error) {
+	if len(r.accounts) == 0 {
+		return Account{}, ErrNoAccounts
+	}
+	known := make([]int, 0, len(r.accounts))
+	unknown := make([]int, 0, len(r.accounts))
+	for i, account := range r.accounts {
+		snapshot := r.quotas[account.ID]
+		switch quotaSortClass(snapshot, now) {
+		case 0:
+			known = append(known, i)
+		case 1:
+			unknown = append(unknown, i)
+		}
+	}
+	pool := known
+	bestRolling, bestWeekly, bestMonthly := -1, -1, -1
+	if len(pool) > 0 {
+		for _, i := range pool {
+			q := r.quotas[r.accounts[i].ID].Quota
+			if q.Rolling.Remaining > bestRolling ||
+				(q.Rolling.Remaining == bestRolling && q.Weekly.Remaining > bestWeekly) ||
+				(q.Rolling.Remaining == bestRolling && q.Weekly.Remaining == bestWeekly && q.Monthly.Remaining > bestMonthly) {
+				bestRolling = q.Rolling.Remaining
+				bestWeekly = q.Weekly.Remaining
+				bestMonthly = q.Monthly.Remaining
+			}
+		}
+		tied := make([]int, 0, len(pool))
+		for _, i := range pool {
+			q := r.quotas[r.accounts[i].ID].Quota
+			if q.Rolling.Remaining == bestRolling && q.Weekly.Remaining == bestWeekly && q.Monthly.Remaining == bestMonthly {
+				tied = append(tied, i)
+			}
+		}
+		pool = tied
+	} else {
+		pool = unknown
+	}
+	if len(pool) == 0 {
+		return Account{}, ErrAllRateLimited
+	}
+	start := r.next % len(r.accounts)
+	chosen := pool[0]
+	for _, i := range pool {
+		if i >= start {
+			chosen = i
+			break
+		}
+	}
+	if advance {
+		r.next = (chosen + 1) % len(r.accounts)
+	}
+	return r.accounts[chosen], nil
+}
+
+func (r *Router) ResolveReason(stickyKey string) (Account, error) {
 	stickyKey = strings.TrimSpace(stickyKey)
-	nowNano := r.now().UnixNano()
+	now := r.now()
+	nowNano := now.UnixNano()
 	r.mu.RLock()
 	if len(r.accounts) == 0 {
 		r.mu.RUnlock()
-		return Account{}, false
+		return Account{}, ErrNoAccounts
 	}
 	if stickyKey == "" {
-		account := r.accounts[0]
+		account, err := r.pickLocked(now, false)
 		r.mu.RUnlock()
-		return account, true
+		return account, err
 	}
 	if binding, ok := r.bindings[stickyKey]; ok {
-		if account, ok := r.byID[binding.accountID]; ok && !r.expired(binding, nowNano) {
+		if account, ok := r.byID[binding.accountID]; ok && !r.expired(binding, nowNano) &&
+			!r.quotas[account.ID].Blocked(now) {
 			binding.lastUsed.Store(nowNano)
 			r.mu.RUnlock()
-			return account, true
+			return account, nil
 		}
 	}
 	r.mu.RUnlock()
@@ -255,34 +334,43 @@ func (r *Router) Resolve(stickyKey string) (Account, bool) {
 	r.mu.Lock()
 	if len(r.accounts) == 0 {
 		r.mu.Unlock()
-		return Account{}, false
+		return Account{}, ErrNoAccounts
 	}
-	now := r.now()
+	now = r.now()
 	nowNano = now.UnixNano()
 	if binding, ok := r.bindings[stickyKey]; ok {
-		if account, ok := r.byID[binding.accountID]; ok && !r.expired(binding, nowNano) {
+		if account, ok := r.byID[binding.accountID]; ok && !r.expired(binding, nowNano) &&
+			!r.quotas[account.ID].Blocked(now) {
 			binding.lastUsed.Store(nowNano)
 			r.mu.Unlock()
-			return account, true
+			return account, nil
 		}
-		delete(r.bindings, stickyKey)
-		r.rev++
+	}
+	account, err := r.pickLocked(now, true)
+	if err != nil {
+		r.mu.Unlock()
+		return Account{}, err
 	}
 	if r.maxBindings > 0 {
 		for len(r.bindings) >= r.maxBindings {
+			if _, bound := r.bindings[stickyKey]; bound {
+				break
+			}
 			if !r.evictOldestLocked() {
 				break
 			}
 		}
 	}
-	index := r.next % len(r.accounts)
-	r.next = (index + 1) % len(r.accounts)
-	account := r.accounts[index]
 	r.bindings[stickyKey] = newSessionBinding(account.ID, now)
 	r.rev++
 	r.mu.Unlock()
 	r.schedulePersist()
-	return account, true
+	return account, nil
+}
+
+func (r *Router) Resolve(stickyKey string) (Account, bool) {
+	account, err := r.ResolveReason(stickyKey)
+	return account, err == nil
 }
 
 func (r *Router) evictOldestLocked() bool {

@@ -97,6 +97,10 @@ func (s *Server) SetAccounts(accounts []Account) {
 	s.router.SetAccounts(accounts)
 }
 
+func (s *Server) SetQuotas(quotas map[string]QuotaSnapshot) {
+	s.router.SetQuotas(quotas)
+}
+
 func (s *Server) Bindings() map[string]string {
 	return s.router.Bindings()
 }
@@ -209,8 +213,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	} else {
 		stickyKey = strings.TrimSpace(r.Header.Get("x-ocgo-session"))
 	}
-	account, ok := s.router.Resolve(stickyKey)
-	if !ok {
+	account, err := s.router.ResolveReason(stickyKey)
+	if errors.Is(err, ErrAllRateLimited) {
+		writeJSONError(w, http.StatusTooManyRequests, "所有已选密钥的 5 小时额度已用完，请等待重置")
+		return
+	}
+	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "尚未配置 OpenCode Go 密钥")
 		return
 	}

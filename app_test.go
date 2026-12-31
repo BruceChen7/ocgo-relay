@@ -462,11 +462,11 @@ func TestKeySelectionControlsRouting(t *testing.T) {
 	firstID := proxy.AccountID("oc_sk_first_key")
 	secondID := proxy.AccountID("oc_sk_second_key")
 
-	if got := app.Find("id:route-count").Text; got != "2 / 2 参与路由" {
-		t.Fatalf("route count = %q", got)
-	}
 	if got := app.Find("id:menu-key-count").Text; got != "2 / 2" {
 		t.Fatalf("menu key count = %q", got)
+	}
+	if !app.Exists("id:quota-row-"+firstID) || !app.Exists("id:quota-row-"+secondID) {
+		t.Fatal("both selected keys should show quota rows on the home panel")
 	}
 
 	for _, session := range []string{"s-1", "s-2"} {
@@ -508,18 +508,15 @@ func TestKeySelectionControlsRouting(t *testing.T) {
 	}
 
 	app.Press("id:key-close")
-	app.WaitFor("id:route-count", 2*time.Second)
-	if got := app.Find("id:route-count").Text; got != "1 / 2 参与路由" {
-		t.Fatalf("route count after deselect = %q", got)
-	}
+	app.WaitFor("id:quota-row-"+firstID, 2*time.Second)
 	if got := app.Find("id:menu-key-count").Text; got != "1 / 2" {
 		t.Fatalf("menu key count after deselect = %q", got)
 	}
-	if app.Exists("id:route-chip-" + secondID) {
-		t.Fatal("deselected key should not be shown in route chips")
+	if app.Exists("id:quota-row-" + secondID) {
+		t.Fatal("deselected key should not be shown in home quota rows")
 	}
-	if !app.Exists("id:route-chip-" + firstID) {
-		t.Fatal("selected key should be shown in route chips")
+	if !app.Exists("id:quota-row-" + firstID) {
+		t.Fatal("selected key should be shown in home quota rows")
 	}
 
 	sendGatewaySession(t, ctl.proxy.Addr(), secondSession)
@@ -558,26 +555,23 @@ func TestRoutingSummaryShowsOverflow(t *testing.T) {
 		ids[i] = proxy.AccountID(key)
 	}
 
-	if got := app.Find("id:route-count").Text; got != "4 / 4 参与路由" {
-		t.Fatalf("route count = %q", got)
-	}
 	if got := app.Find("id:menu-key-count").Text; got != "4 / 4" {
 		t.Fatalf("menu key count = %q", got)
 	}
-	if got := app.Find("id:route-note").Text; got != "新会话在选中的 4 个密钥间轮询；点 +2 查看全部。" {
-		t.Fatalf("route note = %q", got)
+	if got := app.Find("id:quota-rule-note").Text; got != "选路规则：新会话选 5 小时剩余最高的 Key；同分比周 / 月，再轮询。" {
+		t.Fatalf("quota rule note = %q", got)
 	}
-	if !app.Exists("id:route-chip-"+ids[0]) || !app.Exists("id:route-chip-"+ids[1]) {
-		t.Fatal("first two selected keys should show as chips")
+	if !app.Exists("id:quota-row-"+ids[0]) || !app.Exists("id:quota-row-"+ids[1]) {
+		t.Fatal("first two selected keys should show full quota rows")
 	}
-	if app.Exists("id:route-chip-"+ids[2]) || app.Exists("id:route-chip-"+ids[3]) {
-		t.Fatal("extra selected keys should be collapsed")
+	if app.Exists("id:quota-row-"+ids[2]) || app.Exists("id:quota-row-"+ids[3]) {
+		t.Fatal("extra selected keys should collapse to compact rows")
 	}
-	if got := app.Find("id:route-more").Props.Label; got != "查看其余 2 个参与路由的密钥" {
-		t.Fatalf("route more label = %q", got)
+	if !app.Exists("id:quota-more-"+ids[2]) || !app.Exists("id:quota-more-"+ids[3]) {
+		t.Fatal("extra selected keys should show compact quota rows")
 	}
 
-	app.Press("id:route-more")
+	app.Press("id:quota-more-" + ids[2])
 	app.WaitFor("id:key-input", 2*time.Second)
 	if got := app.Find("id:account-selected-count").Text; got != "已选 4 / 4" {
 		t.Fatalf("selected count = %q", got)
@@ -585,15 +579,15 @@ func TestRoutingSummaryShowsOverflow(t *testing.T) {
 	app.Press("id:account-select-" + ids[3])
 	app.WaitUntil(2*time.Second, func() bool { return len(store.savedSelected()) == 3 })
 	app.Press("id:key-close")
-	app.WaitFor("id:route-count", 2*time.Second)
-	if got := app.Find("id:route-count").Text; got != "3 / 4 参与路由" {
-		t.Fatalf("route count after deselect = %q", got)
+	app.WaitFor("id:quota-more-"+ids[2], 2*time.Second)
+	if got := app.Find("id:menu-key-count").Text; got != "3 / 4" {
+		t.Fatalf("menu key count after deselect = %q", got)
 	}
-	if got := app.Find("id:route-note").Text; got != "新会话在选中的 3 个密钥间轮询；点 +1 查看全部。" {
-		t.Fatalf("route note after deselect = %q", got)
+	if !app.Exists("id:quota-more-" + ids[2]) {
+		t.Fatal("remaining third selected key should stay as compact row")
 	}
-	if got := app.Find("id:route-more").Props.Label; got != "查看其余 1 个参与路由的密钥" {
-		t.Fatalf("route more label after deselect = %q", got)
+	if app.Exists("id:quota-more-"+ids[3]) || app.Exists("id:quota-row-"+ids[3]) {
+		t.Fatal("deselected fourth key should not show on home panel")
 	}
 }
 
@@ -637,8 +631,11 @@ func TestSelectionKeepsAtLeastOneKey(t *testing.T) {
 	app.WaitUntil(3*time.Second, func() bool {
 		return app.Exists("id:proxy-status") && app.Find("id:proxy-status").Text == "代理运行中"
 	})
-	if got := app.Find("id:route-count").Text; got != "1 / 3 参与路由" {
-		t.Fatalf("route count = %q", got)
+	if got := app.Find("id:menu-key-count").Text; got != "1 / 3" {
+		t.Fatalf("menu key count = %q", got)
+	}
+	if !app.Exists("id:quota-row-"+ids[1]) || app.Exists("id:quota-row-"+ids[0]) {
+		t.Fatal("home panel should only show the selected key")
 	}
 
 	app.Press("id:menu-key")
