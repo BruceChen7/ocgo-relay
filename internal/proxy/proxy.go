@@ -27,7 +27,9 @@ type Config struct {
 	Transport       http.RoundTripper
 	Logf            func(format string, args ...any)
 	OnError         func(error)
-	Bindings        BindingStore
+	// OnPromptCache receives prompt-cache token usage after a proxied response body finishes; it must not block.
+	OnPromptCache func(PromptCacheUsage)
+	Bindings      BindingStore
 }
 
 type Server struct {
@@ -74,7 +76,11 @@ func New(cfg Config) (*Server, error) {
 		transport = defaultUpstreamTransport()
 	}
 	s.reverse = &httputil.ReverseProxy{
-		Transport:     transport,
+		Transport: &promptCacheTransport{
+			base:    transport,
+			onUsage: cfg.OnPromptCache,
+			now:     time.Now,
+		},
 		FlushInterval: -1,
 		Rewrite:       s.rewrite,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -227,7 +233,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	r.Header.Del("x-ocgo-session")
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w}
-	s.reverse.ServeHTTP(rec, r)
+	s.reverse.ServeHTTP(rec, r.WithContext(withPromptCacheAccount(r.Context(), account.ID)))
 	status := rec.status
 	if status == 0 {
 		status = http.StatusOK
@@ -247,6 +253,9 @@ func (s *Server) rewrite(pr *httputil.ProxyRequest) {
 	pr.Out.URL = &target
 	pr.Out.Host = s.upstream.Host
 	pr.Out.Header.Set("User-Agent", DefaultUserAgent)
+	if s.cfg.OnPromptCache != nil && usageResponsePath(mapped) {
+		pr.Out.Header.Del("Accept-Encoding")
+	}
 }
 
 func upstreamPath(path string) (string, bool) {
