@@ -525,6 +525,7 @@ func (c *Controller) endpointSection() core.Node {
 				},
 			},
 			core.Dynamic(func(*core.Scope) core.Node { return c.quotaSection() }),
+			core.Dynamic(func(*core.Scope) core.Node { return c.cacheSection() }),
 		},
 	}
 }

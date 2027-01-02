@@ -207,6 +207,7 @@ type Controller struct {
 
 	keys          *core.Signal[keySet]
 	quotas        *core.Signal[quotaSet]
+	cacheUsage    *core.Signal[cacheHistory]
 	phase         *core.Signal[ProxyPhase]
 	view          *core.Signal[PanelView]
 	validation    *core.Signal[Validation]
@@ -253,6 +254,7 @@ func NewController(app *core.Scope, cfg controllerConfig) *Controller {
 		endpoint:      "http://" + cfg.ListenAddr,
 		keys:          core.NewSignalFunc(app, keySet{selected: map[string]bool{}}, nil),
 		quotas:        core.NewSignalFunc(app, quotaSet{snapshots: map[string]proxy.QuotaSnapshot{}}, nil),
+		cacheUsage:    core.NewSignalFunc(app, cacheHistory{}, cacheHistoryEqual),
 		phase:         core.NewSignal(app, PhaseLoading),
 		view:          core.NewSignal(app, ViewHome),
 		validation:    core.NewSignal(app, Validation{Phase: ValidationIdle}),
@@ -272,6 +274,7 @@ func NewController(app *core.Scope, cfg controllerConfig) *Controller {
 		UpstreamBaseURL: cfg.UpstreamBaseURL,
 		Bindings:        cfg.Bindings,
 		Logf:            c.logf,
+		OnPromptCache:   c.recordCacheUsage,
 		OnError: func(err error) {
 			c.post(func() {
 				phase := c.phase.Get()
